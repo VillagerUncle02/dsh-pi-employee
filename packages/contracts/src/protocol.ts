@@ -16,6 +16,7 @@ import {
   type FailureCategory,
   type Result,
 } from "./errors.js";
+import { decodeUtf8, utf8ByteLength } from "./utf8.js";
 import {
   NON_TERMINAL_INTERVAL_STATES,
   REPORT_DIAGNOSTIC_CODES,
@@ -24,12 +25,7 @@ import {
   type TerminalStatus,
 } from "./terminal-diagnostics.js";
 
-const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder();
-
-export function utf8ByteLength(value: string): number {
-  return textEncoder.encode(value).length;
-}
+export { utf8ByteLength };
 
 function hasControlCharacters(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -627,7 +623,7 @@ export function parseFrameText(input: string | Uint8Array): Result<ProtocolFrame
     if (input.byteLength > MAX_FRAME_BYTES) {
       return fail("PROTOCOL_ERROR", { issue: "frame_too_large" });
     }
-    rawText = textDecoder.decode(input);
+    rawText = decodeUtf8(input);
   }
   if (rawText.trim().length === 0) {
     return fail("PROTOCOL_ERROR", { issue: "empty_frame" });
