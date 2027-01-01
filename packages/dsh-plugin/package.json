@@ -1,7 +1,6 @@
 {
   "name": "dsh-pi-employee",
   "version": "0.0.0",
-  "private": true,
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -15,5 +14,17 @@
     "@dsh-pi-employee/contracts": "workspace:*",
     "@dsh-pi-employee/diagnostics": "workspace:*",
     "zod": "4.6.7"
+  },
+  "description": "DSH plugin exposing pi_delegate and delivering PI reports back to DSH sessions.",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": "0.4.1-alpha.1"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.4.1-alpha.1"
   }
 }

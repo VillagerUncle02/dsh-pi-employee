@@ -3,6 +3,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { systemClock, systemTimers } from "@dsh-pi-employee/contracts";
+import { createDiagnosticLogger, type DiagnosticLogger } from "@dsh-pi-employee/diagnostics";
 import {
   parseHubConfig,
   PipeAlreadyRunningError,
@@ -11,6 +12,7 @@ import {
   type HubService,
 } from "@dsh-pi-employee/hub";
 
+import { runAttach } from "./attach.js";
 import {
   formatHubStatus,
   HubStartTimeoutError,
@@ -20,6 +22,7 @@ import {
 } from "./hub-client.js";
 
 export const CLI_PACKAGE = "@dsh-pi-employee/cli";
+export { ATTACH_HELP, parseAttachArgs, isDetachKeystroke } from "./attach.js";
 
 export const CLI_HELP = [
   "Usage: dsh-pi <command> [options]",
@@ -28,6 +31,8 @@ export const CLI_HELP = [
   "  dsh-pi hub start     Start the local hub in the background if not running",
   "  dsh-pi hub stop      Stop the local hub and remove its runtime file",
   "  dsh-pi hub status    Check the local hub via authenticated IPC",
+  "  dsh-pi attach <thread_id> [--takeover]",
+  "                       Attach to a live worker's native PI TUI",
   "  dsh-pi --help        Show this help",
   "",
 ].join("\n");
@@ -62,11 +67,18 @@ async function runHubServe(env: Record<string, string | undefined>): Promise<num
   try {
     const paths = resolveHubPaths(env);
     const config = parseHubConfig(env);
+    let logger: DiagnosticLogger | undefined;
+    try {
+      logger = createDiagnosticLogger({ home: paths.home, component: "hub", env });
+    } catch {
+      logger = undefined;
+    }
     service = await startHubService({
       home: paths.home,
       clock: systemClock,
       timers: systemTimers,
       config,
+      ...(logger !== undefined ? { logger } : {}),
     });
   } catch (error) {
     if (error instanceof PipeAlreadyRunningError) {
@@ -196,6 +208,9 @@ export async function main(
   }
   if (command === "hub") {
     return runHubCommand(args.slice(1), env, io);
+  }
+  if (command === "attach") {
+    return runAttach(args.slice(1), env, io);
   }
   io.err(`dsh-pi: unknown command: ${command}\n`);
   io.err(CLI_HELP);

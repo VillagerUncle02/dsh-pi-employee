@@ -18,6 +18,7 @@ import type { ZodType } from "zod";
 
 import { IpcChannel } from "./ipc.js";
 import type { AcceptedDelegation, HubRepository } from "./repository.js";
+import type { PiTrustResolver } from "./trust.js";
 import type { TransportConnection } from "./transport.js";
 import type { ClientFrame } from "./ipc.js";
 
@@ -34,6 +35,7 @@ export interface HubRouterOptions {
   readonly stopHooks: HubStopHooks;
   readonly onStopped?: () => void | Promise<void>;
   readonly onDelegationAccepted?: (accepted: AcceptedDelegation) => void;
+  readonly trustResolver?: Pick<PiTrustResolver, "resolve">;
 }
 
 export interface RouterConnection {
@@ -198,6 +200,7 @@ export class HubRouter {
   private readonly stopHooks: HubStopHooks;
   private readonly onStopped: (() => void | Promise<void>) | undefined;
   private readonly onDelegationAccepted: ((accepted: AcceptedDelegation) => void) | undefined;
+  private readonly trustResolver: Pick<PiTrustResolver, "resolve"> | undefined;
   private readonly routes = new Map<string, Map<ClientKind, RouteEntry>>();
   private readonly connections = new Map<string, RouterConnectionImpl>();
   private readonly closeListeners: Array<(connection: RouterConnection) => void> = [];
@@ -212,6 +215,7 @@ export class HubRouter {
     this.stopHooks = options.stopHooks;
     this.onStopped = options.onStopped;
     this.onDelegationAccepted = options.onDelegationAccepted;
+    this.trustResolver = options.trustResolver;
     this.registerBuiltInRoutes();
   }
 
@@ -311,6 +315,12 @@ export class HubRouter {
         if (!isExistingDirectory(frame.workdir)) {
           return delegateFailure(frame.requestId, frame.messageId, fail("INVALID_WORKDIR"));
         }
+        if (this.trustResolver !== undefined) {
+          const trust = this.trustResolver.resolve(frame.workdir);
+          if (!trust.ok) {
+            return delegateFailure(frame.requestId, frame.messageId, trust);
+          }
+        }
         const result = this.repository.acceptDelegation({
           messageId: frame.messageId,
           correlationId: frame.correlationId,
@@ -348,26 +358,55 @@ export class HubRouter {
       if (this.stopState === "stopped") {
         return hubStopSuccess(frame.requestId);
       }
-      if (this.stopState === "stopping" && this.stopPromise) {
-        const failure = await this.stopPromise;
-        return failure ? hubStopFailure(frame.requestId, failure) : hubStopSuccess(frame.requestId);
-      }
-      const active = await this.stopHooks.hasActiveWork();
-      if (active) {
+      if (this.stopState === "stopping") {
+        if (this.stopPromise !== undefined) {
+          const failure = await this.stopPromise;
+          return failure
+            ? hubStopFailure(frame.requestId, failure)
+            : hubStopSuccess(frame.requestId);
+        }
         return hubStopFailure(frame.requestId, fail("HUB_BUSY"));
       }
-      const currentState = this.currentStopState();
-      if (currentState === "stopped") {
-        return hubStopSuccess(frame.requestId);
-      }
-      if (currentState === "stopping" && this.stopPromise) {
-        const failure = await this.stopPromise;
-        return failure ? hubStopFailure(frame.requestId, failure) : hubStopSuccess(frame.requestId);
-      }
       this.stopState = "stopping";
-      const stopPromise = this.runStopHooks();
-      this.stopPromise = stopPromise;
-      const failure = await stopPromise;
+      const attempt = (async (): Promise<Failure | null> => {
+        let active: boolean;
+        try {
+          active = await this.stopHooks.hasActiveWork();
+        } catch (error) {
+          this.stopState = "idle";
+          return failureFromUnknown(error);
+        }
+        if (active) {
+          this.stopState = "idle";
+          return fail("HUB_BUSY");
+        }
+        const settled = await Promise.allSettled([
+          Promise.resolve().then(() => this.stopHooks.shutdownWorkers()),
+          Promise.resolve().then(() => this.stopHooks.closeAttachClients()),
+        ]);
+        const rejected = settled.find(
+          (item): item is PromiseRejectedResult => item.status === "rejected",
+        );
+        if (rejected) {
+          this.stopState = "idle";
+          return failureFromUnknown(rejected.reason);
+        }
+        this.stopState = "stopped";
+        if (this.onStopped) {
+          const callback = this.onStopped;
+          setImmediate(() => {
+            void Promise.resolve()
+              .then(() => callback())
+              .catch(() => undefined);
+          });
+        }
+        return null;
+      })();
+      this.stopPromise = attempt;
+      const failure = await attempt;
+      if ((this.stopState as StopState) === "idle" && this.stopPromise === attempt) {
+        this.stopPromise = undefined;
+      }
       return failure ? hubStopFailure(frame.requestId, failure) : hubStopSuccess(frame.requestId);
     });
   }

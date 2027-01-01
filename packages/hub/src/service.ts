@@ -26,6 +26,8 @@ export interface HubServiceOptions {
   readonly workerCommandResolver?: WorkerCommandResolver;
   readonly createWorkerPty?: WorkerPtyFactory;
   readonly logger?: DiagnosticLogger;
+  readonly piAgentDir?: string;
+  readonly trustResolver?: Parameters<typeof createHub>[0]["trustResolver"];
 }
 
 export interface HubService {
@@ -130,6 +132,8 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
         ? { createWorkerPty: options.createWorkerPty }
         : {}),
       ...(options.logger !== undefined ? { logger: options.logger } : {}),
+      ...(options.piAgentDir !== undefined ? { piAgentDir: options.piAgentDir } : {}),
+      ...(options.trustResolver !== undefined ? { trustResolver: options.trustResolver } : {}),
     });
   } catch (error) {
     await server.close().catch(() => undefined);

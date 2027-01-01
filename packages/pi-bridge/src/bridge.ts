@@ -8,6 +8,8 @@ import {
   type Timers,
 } from "@dsh-pi-employee/contracts";
 
+import type { DiagnosticLogger, SafeLogFields } from "@dsh-pi-employee/diagnostics";
+
 import { readBridgeConfig, type BridgeEnvConfig } from "./env.js";
 import type {
   BridgeAgentSettledEvent,
@@ -24,6 +26,7 @@ export interface CreateBridgeOptions {
   readonly ports: BridgePorts;
   readonly clock: Clock;
   readonly timers: Timers;
+  readonly logger?: DiagnosticLogger;
 }
 
 export interface Bridge {
@@ -87,6 +90,23 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
   let disposed = false;
   let sessionActive = false;
   let sessionGeneration = 0;
+
+  const log = (
+    level: "debug" | "info" | "warn",
+    eventCode: string,
+    fields: SafeLogFields,
+  ): void => {
+    if (!options.logger) return;
+    try {
+      options.logger[level](eventCode, fields);
+    } catch {
+      // Diagnostics failures never affect bridge behavior.
+    }
+  };
+  const baseFields = (): SafeLogFields => ({
+    threadId: config.threadId,
+    workerInstanceId: config.workerInstanceId,
+  });
   let connection: BridgeConnection | undefined;
   let unsubscribeFrame: (() => void) | undefined;
   let unsubscribeClose: (() => void) | undefined;
@@ -183,6 +203,16 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
     pendingInjection = undefined;
     seenMessages.set(pending.messageId, "terminal");
     if (lateOwnRun) suppressLateOwnRun = true;
+    log("warn", "pi.task_failed", {
+      ...baseFields(),
+      intervalId: pending.intervalId,
+      messageId: pending.messageId,
+      correlationId: pending.correlationId,
+      code: "PI_INPUT_FAILED",
+      category: "unavailable",
+      reason: lateOwnRun ? "confirmation_timeout" : "injection_not_confirmed",
+      ok: false,
+    });
     sendFrame({
       type: "worker.outcome",
       intervalId: pending.intervalId,
@@ -213,6 +243,15 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
     if (seen === "deferred" && isBusy()) return;
     if (isBusy()) {
       seenMessages.set(frame.messageId, "deferred");
+      log("info", "pi.task_deferred", {
+        ...baseFields(),
+        intervalId: frame.intervalId,
+        messageId: frame.messageId,
+        correlationId: frame.correlationId,
+        reason: "worker-busy",
+        outcome: "deferred",
+        ok: true,
+      });
       sendFrame({
         type: "worker.taskDeferred",
         intervalId: frame.intervalId,
@@ -223,6 +262,14 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
       return;
     }
     seenMessages.set(frame.messageId, "pending");
+    log("info", "pi.task_received", {
+      ...baseFields(),
+      intervalId: frame.intervalId,
+      messageId: frame.messageId,
+      correlationId: frame.correlationId,
+      outcome: "pending",
+      ok: true,
+    });
     const pending: PendingInjection = {
       intervalId: frame.intervalId,
       messageId: frame.messageId,
@@ -280,6 +327,14 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
           correlationId: pending.correlationId,
           outcomeSent: false,
         };
+        log("info", "pi.task_accepted", {
+          ...baseFields(),
+          intervalId: pending.intervalId,
+          messageId: pending.messageId,
+          correlationId: pending.correlationId,
+          outcome: "accepted",
+          ok: true,
+        });
         sendFrame({
           type: "worker.taskAccepted",
           intervalId: pending.intervalId,
@@ -382,6 +437,15 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
         const frame = buildOutcomeFrame(active, event.aborted);
         activeDsh = undefined;
         seenMessages.set(active.messageId, "terminal");
+        log("info", "pi.outcome_sent", {
+          ...baseFields(),
+          intervalId: active.intervalId,
+          messageId: active.messageId,
+          correlationId: active.correlationId,
+          status: frame.type === "worker.outcome" ? frame.status : "failed",
+          outcome: frame.type === "worker.outcome" ? frame.status : "failed",
+          ok: true,
+        });
         sendFrame(frame);
       }
       humanActive = false;
@@ -395,6 +459,7 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
     }
     if (humanActive) {
       humanActive = false;
+      log("info", "pi.idle", { ...baseFields(), outcome: "idle", ok: true });
       sendFrame({
         type: "worker.idle",
         workerInstanceId: config.workerInstanceId,
@@ -404,6 +469,15 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
 
   const handleUiPrompt = (state: "waiting" | "resolved", event: BridgeUiPromptEvent): void => {
     if (!sessionActive || disposed) return;
+    log("info", "pi.human_attention", {
+      ...baseFields(),
+      ...(activeDsh
+        ? { intervalId: activeDsh.intervalId, correlationId: activeDsh.correlationId }
+        : {}),
+      state,
+      kind: event.kind,
+      ok: true,
+    });
     sendFrame({
       type: "worker.humanAttention",
       workerInstanceId: config.workerInstanceId,
@@ -491,6 +565,7 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
     resetObservationState();
     sessionActive = true;
     registerHostObservers(generation);
+    log("info", "pi.connecting", { ...baseFields(), ok: true });
     let nextConnection: BridgeConnection;
     try {
       nextConnection = await options.ports.connect(config, {
@@ -498,6 +573,7 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
         timers: options.timers,
       });
     } catch {
+      log("warn", "pi.connect_failed", { ...baseFields(), reason: "unavailable", ok: false });
       if (generation === sessionGeneration && !disposed) {
         sessionActive = false;
         resetObservationState();
@@ -513,11 +589,13 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
       return;
     }
     connection = nextConnection;
+    log("info", "pi.connected", { ...baseFields(), ok: true });
     unsubscribeFrame = nextConnection.onFrame((frame) => {
       if (generation === sessionGeneration && sessionActive) handleFrame(frame);
     });
     unsubscribeClose = nextConnection.onClose(() => {
       if (connection === nextConnection) {
+        log("warn", "pi.disconnected", { ...baseFields(), reason: "connection_closed", ok: false });
         sessionGeneration += 1;
         sessionActive = false;
         detachConnection(false);
@@ -525,6 +603,7 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
       }
     });
     try {
+      log("info", "pi.register_sent", { ...baseFields(), ok: true });
       nextConnection.send({
         type: "worker.register",
         threadId: config.threadId,
@@ -555,6 +634,7 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
     dispose() {
       if (disposed) return;
       disposed = true;
+      log("info", "pi.disposed", { ...baseFields(), ok: true });
       sessionGeneration += 1;
       sessionActive = false;
       unsubscribeStart();

@@ -10,6 +10,7 @@ import {
 import type { DatabaseSync } from "node:sqlite";
 import type { DiagnosticLogger } from "@dsh-pi-employee/diagnostics";
 
+import { AttachBroker } from "./attach-broker.js";
 import { DEFAULT_HUB_CONFIG, validateHubConfig, type HubConfig } from "./config.js";
 import { openHubDatabase } from "./db.js";
 import { ensureHubDirectories, HUB_HOME_ENV, resolveHubPaths, type HubPaths } from "./paths.js";
@@ -18,6 +19,7 @@ import { HubRepository } from "./repository.js";
 import { HubRouter, type HubStopHooks } from "./router.js";
 import { generateLocalToken, type HubRuntimeInfo } from "./runtime-file.js";
 import { OutboxDeliveryScheduler } from "./scheduler.js";
+import { defaultPiAgentDir, PiTrustResolver } from "./trust.js";
 import {
   WorkerManager,
   type WorkerCommandResolver,
@@ -35,6 +37,7 @@ export interface HubComponentDependencies {
   readonly router: HubRouter;
   readonly scheduler: OutboxDeliveryScheduler;
   readonly workerManager: WorkerManager;
+  readonly attachBroker: AttachBroker;
   readonly runtimeInfo: HubRuntimeInfo;
 }
 
@@ -49,6 +52,7 @@ export interface Hub {
   readonly router: HubRouter;
   readonly scheduler: OutboxDeliveryScheduler;
   readonly workerManager: WorkerManager;
+  readonly attachBroker: AttachBroker;
   readonly runtimeInfo: HubRuntimeInfo;
   registerComponent<T>(name: string, factory: (dependencies: HubComponentDependencies) => T): T;
   getComponent<T>(name: string): T | undefined;
@@ -68,6 +72,8 @@ export interface CreateHubOptions {
   readonly workerCommandResolver?: WorkerCommandResolver;
   readonly createWorkerPty?: WorkerPtyFactory;
   readonly logger?: DiagnosticLogger;
+  readonly piAgentDir?: string;
+  readonly trustResolver?: Pick<PiTrustResolver, "resolve">;
 }
 
 export function createHub(options: CreateHubOptions): Hub {
@@ -99,23 +105,30 @@ export function createHub(options: CreateHubOptions): Hub {
     };
     const providedStopHooks = options.stopHooks;
     const workerHolder: { current?: WorkerManager } = {};
+    const attachHolder: { current?: AttachBroker } = {};
     const stopHooks: HubStopHooks = {
       hasActiveWork: () =>
         providedStopHooks ? providedStopHooks.hasActiveWork() : repository.hasActiveIntervals(),
       shutdownWorkers: async () => {
+        await attachHolder.current?.closeAll("hub-stopped");
         await workerHolder.current?.shutdown();
         if (providedStopHooks) await providedStopHooks.shutdownWorkers();
       },
       closeAttachClients: async () => {
+        await attachHolder.current?.closeAll("hub-stopped");
         if (providedStopHooks) await providedStopHooks.closeAttachClients();
       },
     };
+    const trustResolver =
+      options.trustResolver ??
+      new PiTrustResolver({ agentDir: options.piAgentDir ?? defaultPiAgentDir() });
     const router = new HubRouter({
       token,
       hubInstanceId,
       repository,
       stopHooks,
       ...(options.onStopped !== undefined ? { onStopped: options.onStopped } : {}),
+      trustResolver,
       onDelegationAccepted: (accepted) => {
         workerHolder.current?.onDelegationAccepted(accepted);
       },
@@ -150,6 +163,13 @@ export function createHub(options: CreateHubOptions): Hub {
       ...(options.logger !== undefined ? { logger: options.logger } : {}),
     });
     workerHolder.current = activeWorkerManager;
+    const attachBroker = new AttachBroker({
+      repository,
+      router,
+      workerManager: activeWorkerManager,
+      ...(options.logger !== undefined ? { logger: options.logger } : {}),
+    });
+    attachHolder.current = attachBroker;
 
     const components = new Map<string, unknown>();
     let closed = false;
@@ -164,6 +184,7 @@ export function createHub(options: CreateHubOptions): Hub {
       router,
       scheduler,
       workerManager: activeWorkerManager,
+      attachBroker,
       runtimeInfo,
       registerComponent: <T>(
         name: string,
@@ -183,6 +204,7 @@ export function createHub(options: CreateHubOptions): Hub {
           router,
           scheduler,
           workerManager: activeWorkerManager,
+          attachBroker,
           runtimeInfo,
         });
         components.set(name, value);
@@ -196,6 +218,11 @@ export function createHub(options: CreateHubOptions): Hub {
       close: () => {
         if (closed) return;
         closed = true;
+        try {
+          attachBroker.dispose();
+        } catch {
+          // Best-effort cleanup.
+        }
         scheduler.close();
         components.clear();
         try {

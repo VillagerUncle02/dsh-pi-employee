@@ -144,6 +144,21 @@ function findProtectedResources(cwd: string, homeDir: string): string[] {
   return resources;
 }
 
+export function defaultPiAgentDir(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const configured = env.PI_CODING_AGENT_DIR;
+  if (configured !== undefined && configured.trim().length > 0) {
+    const trimmed = configured.trim();
+    if (trimmed === "~") return os.homedir();
+    if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+      return path.resolve(os.homedir(), trimmed.slice(2));
+    }
+    return path.resolve(trimmed);
+  }
+  return path.join(os.homedir(), ".pi", "agent");
+}
+
 export class PiTrustResolver {
   readonly agentDir: string;
   readonly homeDir: string;

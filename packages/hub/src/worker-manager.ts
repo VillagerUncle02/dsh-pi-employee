@@ -37,7 +37,7 @@ import type { HubRepository, ReportRow, ThreadRow } from "./repository.js";
 import type { HubRouter, RouteContext, RouterConnection } from "./router.js";
 import type { HubRuntimeInfo } from "./runtime-file.js";
 import type { OutboxDeliveryScheduler } from "./scheduler.js";
-import { TerminalMirror } from "./terminal-mirror.js";
+import { TerminalMirror, type TerminalMirrorSnapshot } from "./terminal-mirror.js";
 
 export const WORKER_OFFERED_FALLBACK_TIMEOUT_MS = DEFAULT_TASK_ACK_FALLBACK_MS;
 
@@ -71,6 +71,31 @@ export interface WorkerCommandRequest {
 }
 
 export type WorkerCommandResolver = (request: WorkerCommandRequest) => WorkerCommand;
+
+export interface WorkerAttachTarget {
+  readonly threadId: string;
+  snapshot(): Promise<TerminalMirrorSnapshot>;
+  write(data: string | Uint8Array): void;
+  resize(cols: number, rows: number): Promise<WorkerAttachResize>;
+}
+
+export interface WorkerAttachResize {
+  readonly seq: number;
+  readonly rows: number;
+  readonly cols: number;
+}
+
+export interface WorkerAttachOutputEvent {
+  readonly threadId: string;
+  readonly chunk: HubPtyChunk;
+}
+
+export interface WorkerAttachResizeEvent {
+  readonly threadId: string;
+  readonly seq: number;
+  readonly rows: number;
+  readonly cols: number;
+}
 
 export interface WorkerManagerOptions {
   readonly repository: HubRepository;
@@ -107,6 +132,7 @@ interface WorkerInstance {
   idle: boolean;
   registerTimer?: unknown;
   pendingTask?: PendingTask;
+  outputChain: Promise<void>;
 }
 
 function hashToken(value: string): Buffer {
@@ -161,6 +187,9 @@ export class WorkerManager {
   private readonly workersByInstanceId = new Map<string, WorkerInstance>();
   private readonly workersByThread = new Map<string, WorkerInstance>();
   private readonly connectionToWorker = new Map<string, string>();
+  private readonly attachOutputListeners = new Set<(event: WorkerAttachOutputEvent) => void>();
+  private readonly attachResizeListeners = new Set<(event: WorkerAttachResizeEvent) => void>();
+  private readonly attachClosedListeners = new Set<(threadId: string) => void>();
   private readonly unsubscribeClose: () => void;
   private shuttingDown = false;
 
@@ -218,6 +247,51 @@ export class WorkerManager {
     );
   }
 
+  getAttachTarget(threadId: string): WorkerAttachTarget | undefined {
+    const instance = this.workersByThread.get(threadId);
+    if (!instance || instance.retired || instance.pty === undefined) return undefined;
+    return {
+      threadId,
+      snapshot: async (): Promise<TerminalMirrorSnapshot> => {
+        const currentChain = instance.outputChain;
+        await currentChain;
+        if (instance.retired || instance.pty === undefined) {
+          throw new Error("worker is no longer live");
+        }
+        return await instance.mirror.snapshot();
+      },
+      write: (data: string | Uint8Array): void => {
+        if (instance.retired || instance.pty === undefined) {
+          throw new Error("worker is no longer live");
+        }
+        instance.pty.write(data);
+      },
+      resize: (cols: number, rows: number): Promise<WorkerAttachResize> =>
+        this.resizeWorker(instance, cols, rows),
+    };
+  }
+
+  onAttachOutput(listener: (event: WorkerAttachOutputEvent) => void): () => void {
+    this.attachOutputListeners.add(listener);
+    return () => {
+      this.attachOutputListeners.delete(listener);
+    };
+  }
+
+  onAttachResize(listener: (event: WorkerAttachResizeEvent) => void): () => void {
+    this.attachResizeListeners.add(listener);
+    return () => {
+      this.attachResizeListeners.delete(listener);
+    };
+  }
+
+  onAttachClosed(listener: (threadId: string) => void): () => void {
+    this.attachClosedListeners.add(listener);
+    return () => {
+      this.attachClosedListeners.delete(listener);
+    };
+  }
+
   onDelegationAccepted(accepted: { readonly threadId: string }): void {
     this.handleDelegationAccepted(accepted.threadId);
   }
@@ -248,6 +322,7 @@ export class WorkerManager {
       this.claimRetirement(instance);
       instance.mirror.close();
       this.markThreadRetired(instance);
+      this.notifyAttachClosed(instance.threadId);
       this.info("worker.retired_idle", {
         threadId: instance.threadId,
         workerInstanceId: instance.workerInstanceId,
@@ -294,6 +369,7 @@ export class WorkerManager {
       registered: false,
       retired: false,
       idle: false,
+      outputChain: Promise.resolve(),
     };
     this.workersByInstanceId.set(workerInstanceId, instance);
     this.workersByThread.set(thread.thread_id, instance);
@@ -332,13 +408,27 @@ export class WorkerManager {
         ...(command.name !== undefined ? { name: command.name } : {}),
         onOutput: (chunk) => {
           if (instance.retired) return;
-          void instance.mirror.write(chunk).catch((error: unknown) => {
-            this.logUnexpected("worker.mirror_write_failed", error, {
-              threadId: instance.threadId,
-              workerInstanceId: instance.workerInstanceId,
-              seq: chunk.seq,
-            });
+          const run = instance.outputChain.then(async () => {
+            if (instance.retired || instance.mirror.isClosed) return;
+            try {
+              await instance.mirror.write(chunk);
+            } catch (error: unknown) {
+              if (!instance.retired && !instance.mirror.isClosed) {
+                this.logUnexpected("worker.mirror_write_failed", error, {
+                  threadId: instance.threadId,
+                  workerInstanceId: instance.workerInstanceId,
+                  seq: chunk.seq,
+                });
+              }
+              return;
+            }
+            if (instance.retired) return;
+            this.notifyAttachOutput(instance.threadId, chunk);
           });
+          instance.outputChain = run.then(
+            () => undefined,
+            () => undefined,
+          );
         },
         onExit: (exit) => {
           this.handlePtyExit(instance, exit);
@@ -354,9 +444,12 @@ export class WorkerManager {
         return;
       }
       instance.pty = pty;
+      const spawnedCorrelation = this.correlationIdForThread(instance.threadId);
       this.info("worker.spawned", {
         threadId: instance.threadId,
         workerInstanceId: instance.workerInstanceId,
+        ...(spawnedCorrelation !== undefined ? { correlationId: spawnedCorrelation } : {}),
+        ok: true,
       });
     } catch (error) {
       this.logUnexpected("worker.spawn_failed", error, {
@@ -432,9 +525,12 @@ export class WorkerManager {
     instance.connectionId = context.connection.id;
     instance.idle = true;
     this.connectionToWorker.set(context.connection.id, instance.workerInstanceId);
+    const registeredCorrelation = this.correlationIdForThread(instance.threadId);
     this.info("worker.registered", {
       threadId: instance.threadId,
       workerInstanceId: instance.workerInstanceId,
+      ...(registeredCorrelation !== undefined ? { correlationId: registeredCorrelation } : {}),
+      ok: true,
     });
     this.dispatchQueuedTask(instance);
   }
@@ -501,6 +597,8 @@ export class WorkerManager {
         workerInstanceId: instance.workerInstanceId,
         intervalId,
         messageId,
+        correlationId: task.interval.correlation_id,
+        ok: false,
       });
       this.failAndRetire(instance, "BRIDGE_DISCONNECTED", { terminate: true });
       return;
@@ -510,6 +608,9 @@ export class WorkerManager {
       workerInstanceId: instance.workerInstanceId,
       intervalId,
       messageId,
+      correlationId: task.interval.correlation_id,
+      outcome: "offered",
+      ok: true,
     });
   }
 
@@ -533,13 +634,16 @@ export class WorkerManager {
     if (transition.outcome === "applied" || transition.outcome === "idempotent") {
       if (matchesPending) this.clearPendingTask(instance);
       instance.idle = false;
+      const acceptedCorrelation = this.correlationIdForInterval(frame.intervalId);
       if (transition.outcome === "applied") {
         this.info("worker.task_accepted", {
           threadId: instance.threadId,
           workerInstanceId: instance.workerInstanceId,
           intervalId: frame.intervalId,
           messageId: frame.messageId,
+          ...(acceptedCorrelation !== undefined ? { correlationId: acceptedCorrelation } : {}),
           outcome: "applied",
+          ok: true,
         });
       } else {
         this.debug("worker.task_accepted", {
@@ -547,17 +651,24 @@ export class WorkerManager {
           workerInstanceId: instance.workerInstanceId,
           intervalId: frame.intervalId,
           messageId: frame.messageId,
+          ...(acceptedCorrelation !== undefined ? { correlationId: acceptedCorrelation } : {}),
           outcome: "idempotent",
+          ok: true,
         });
       }
       return;
     }
+    const ignoredAcceptedCorrelation = this.correlationIdForInterval(frame.intervalId);
     this.warn("worker.task_accepted_ignored", {
       threadId: instance.threadId,
       workerInstanceId: instance.workerInstanceId,
       intervalId: frame.intervalId,
       messageId: frame.messageId,
+      ...(ignoredAcceptedCorrelation !== undefined
+        ? { correlationId: ignoredAcceptedCorrelation }
+        : {}),
       reason: transition.reason ?? "ignored",
+      ok: false,
     });
   }
 
@@ -581,22 +692,30 @@ export class WorkerManager {
     if (transition.outcome === "applied" || transition.outcome === "idempotent") {
       if (matchesPending) this.clearPendingTask(instance);
       instance.idle = false;
+      const deferredCorrelation = this.correlationIdForInterval(frame.intervalId);
       this.info("worker.task_deferred", {
         threadId: instance.threadId,
         workerInstanceId: instance.workerInstanceId,
         intervalId: frame.intervalId,
         messageId: frame.messageId,
+        ...(deferredCorrelation !== undefined ? { correlationId: deferredCorrelation } : {}),
         reason: "worker-busy",
         outcome: transition.outcome,
+        ok: true,
       });
       return;
     }
+    const ignoredDeferredCorrelation = this.correlationIdForInterval(frame.intervalId);
     this.warn("worker.task_deferred_ignored", {
       threadId: instance.threadId,
       workerInstanceId: instance.workerInstanceId,
       intervalId: frame.intervalId,
       messageId: frame.messageId,
+      ...(ignoredDeferredCorrelation !== undefined
+        ? { correlationId: ignoredDeferredCorrelation }
+        : {}),
       reason: transition.reason ?? "ignored",
+      ok: false,
     });
   }
 
@@ -634,13 +753,19 @@ export class WorkerManager {
       kind: frame.kind,
     });
     if (transition.outcome === "applied") {
+      const attentionCorrelation =
+        frame.intervalId !== undefined
+          ? this.correlationIdForInterval(frame.intervalId)
+          : undefined;
       this.info("worker.human_attention", {
         threadId: instance.threadId,
         workerInstanceId: instance.workerInstanceId,
         ...(frame.intervalId !== undefined ? { intervalId: frame.intervalId } : {}),
+        ...(attentionCorrelation !== undefined ? { correlationId: attentionCorrelation } : {}),
         state: frame.state,
         kind: frame.kind,
         outcome: "applied",
+        ok: true,
       });
     } else {
       this.debug("worker.human_attention", {
@@ -696,8 +821,10 @@ export class WorkerManager {
       intervalId: frame.intervalId,
       messageId: frame.messageId,
       reportId: result.value.report_id,
+      correlationId: frame.correlationId,
       status: frame.status,
       outcome: frame.status,
+      ok: true,
     });
     this.notifyReportCommitted(result.value);
     this.dispatchQueuedTask(instance);
@@ -833,6 +960,64 @@ export class WorkerManager {
     if (report) this.notifyReportCommitted(report);
   }
 
+  private resizeWorker(
+    instance: WorkerInstance,
+    cols: number,
+    rows: number,
+  ): Promise<WorkerAttachResize> {
+    const run = instance.outputChain.then(async () => {
+      if (instance.retired || instance.pty === undefined) {
+        throw new Error("worker is no longer live");
+      }
+      const pty = instance.pty;
+      pty.resize(cols, rows);
+      const seq = await instance.mirror.resize(cols, rows);
+      const event: WorkerAttachResizeEvent = {
+        threadId: instance.threadId,
+        seq,
+        rows,
+        cols,
+      };
+      this.notifyAttachResize(event);
+      return { seq, rows, cols };
+    });
+    instance.outputChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private notifyAttachOutput(threadId: string, chunk: HubPtyChunk): void {
+    for (const listener of [...this.attachOutputListeners]) {
+      try {
+        listener({ threadId, chunk });
+      } catch {
+        // Attach listeners must not affect worker progress.
+      }
+    }
+  }
+
+  private notifyAttachResize(event: WorkerAttachResizeEvent): void {
+    for (const listener of [...this.attachResizeListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Attach listeners must not affect worker progress.
+      }
+    }
+  }
+
+  private notifyAttachClosed(threadId: string): void {
+    for (const listener of [...this.attachClosedListeners]) {
+      try {
+        listener(threadId);
+      } catch {
+        // Attach listeners must not affect worker progress.
+      }
+    }
+  }
+
   private claimRetirement(instance: WorkerInstance): void {
     if (instance.retired) return;
     instance.retired = true;
@@ -862,6 +1047,7 @@ export class WorkerManager {
   ): void {
     instance.mirror.close();
     if (options.markThreadRetired) this.markThreadRetired(instance);
+    this.notifyAttachClosed(instance.threadId);
     const pty = instance.pty;
     instance.pty = undefined;
     if (options.terminate && pty) {
@@ -952,6 +1138,22 @@ export class WorkerManager {
 
   private debug(eventCode: string, fields: SafeLogFields): void {
     this.emit("debug", eventCode, fields);
+  }
+
+  private correlationIdForInterval(intervalId: string): string | undefined {
+    try {
+      return this.repository.getInterval(intervalId)?.correlation_id;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private correlationIdForThread(threadId: string): string | undefined {
+    try {
+      return this.repository.getIntervalByThread(threadId)?.correlation_id;
+    } catch {
+      return undefined;
+    }
   }
 
   private info(eventCode: string, fields: SafeLogFields): void {

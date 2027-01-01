@@ -1,0 +1,9 @@
+- id: agent-default-model
+  config:
+    provider: proto-fake
+    model: proto-fake-headless
+- insert:
+    - id: pi-employee-test
+      name: "PLUGIN_DIST_PATH"
+    - id: dsh-pi-test-script-adapter
+      name: "SCRIPT_ADAPTER_PATH"

@@ -22,5 +22,8 @@ for (const [entry, outfile] of hostBundles) {
     sourcesContent: false,
     packages: "bundle",
     external: ["node:*"],
+    banner: {
+      js: 'import { createRequire as __dshCreateRequire } from "node:module"; const require = __dshCreateRequire(import.meta.url);',
+    },
   });
 }

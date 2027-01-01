@@ -554,6 +554,7 @@ export type TerminalOutputFrame = z.infer<typeof terminalOutputFrameSchema>;
 export type TerminalInputFrame = z.infer<typeof terminalInputFrameSchema>;
 export type TerminalResizeFrame = z.infer<typeof terminalResizeFrameSchema>;
 export type TerminalResizedFrame = z.infer<typeof terminalResizedFrameSchema>;
+export type ControllerTakeoverFrame = z.infer<typeof controllerTakeoverFrameSchema>;
 export type AttachRoleChangedFrame = z.infer<typeof attachRoleChangedFrameSchema>;
 export type AttachClosedFrame = z.infer<typeof attachClosedFrameSchema>;
 export type HealthRequestFrame = z.infer<typeof healthRequestFrameSchema>;
