@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import type { Clock } from "@dsh-pi-employee/contracts";
+import type { Clock, ReportDeliverFrame } from "@dsh-pi-employee/contracts";
 import {
   HUB_HOME_ENV,
   HubIpcClient,
@@ -49,9 +49,10 @@ afterEach(async () => {
 function runCli(
   args: readonly string[],
   home: string,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, [cliEntry, ...args], {
-    env: { ...process.env, [HUB_HOME_ENV]: home },
+    env: { ...process.env, [HUB_HOME_ENV]: home, ...extraEnv },
     encoding: "utf8",
     timeout: 20000,
     windowsHide: true,
@@ -315,6 +316,136 @@ describe("dsh-pi hub CLI", () => {
         expect(pending).toHaveLength(countsBefore.reports + 3);
       } finally {
         dbAfterSecond.close();
+      }
+    },
+    40000,
+  );
+
+  testIfBuilt(
+    "applies public timeout env in a real hub process, accepts boundary values, and rejects invalid env before creating runtime",
+    async () => {
+      const maxEnv = {
+        DSH_PI_REPORT_ACK_TIMEOUT_MS: "300000",
+        DSH_PI_REPORT_RETRY_BASE_MS: "60000",
+        DSH_PI_REPORT_RETRY_MAX_MS: "3600000",
+        DSH_PI_WORKER_REGISTER_TIMEOUT_MS: "120000",
+      };
+      const maxHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-pi-cli-config-max-"));
+      homes.push(maxHome);
+      const maxPaths = resolveHubPaths({ [HUB_HOME_ENV]: maxHome });
+      const maxStart = runCli(["hub", "start"], maxHome, maxEnv);
+      expect(maxStart.status).toBe(0);
+      expect(maxStart.stdout).toContain("Hub started.");
+      const maxRuntime = readRuntimeFile(maxPaths.runtimeFile);
+      expect(maxRuntime).toBeDefined();
+      pids.push(maxRuntime!.pid);
+      const maxStatus = runCli(["hub", "status"], maxHome, maxEnv);
+      expect(maxStatus.status).toBe(0);
+      expect(maxStatus.stdout).toContain("Hub is running.");
+      const maxStop = runCli(["hub", "stop"], maxHome, maxEnv);
+      expect(maxStop.status).toBe(0);
+      expect(fs.existsSync(maxPaths.runtimeFile)).toBe(false);
+
+      const shortHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-pi-cli-config-short-"));
+      homes.push(shortHome);
+      const workdir = path.join(shortHome, "workdir");
+      fs.mkdirSync(workdir, { recursive: true });
+      const shortPaths = resolveHubPaths({ [HUB_HOME_ENV]: shortHome });
+      const db = openHubDatabase(shortPaths.databasePath, { nowMs: 1 });
+      let idCounter = 0;
+      const repo = new HubRepository(db, {
+        clock: { now: () => 5000 },
+        newId: () => `cfg-${++idCounter}`,
+      });
+      const accepted = repo.acceptDelegation({
+        messageId: "message-config",
+        correlationId: "corr-config",
+        dshSessionId: "dsh-config",
+        workdir,
+        content: "config task",
+      });
+      if (!accepted.ok) throw new Error("accept failed");
+      repo.markTaskOffered(accepted.value.intervalId, accepted.value.messageId, "worker-1");
+      repo.recordTaskAccepted(accepted.value.intervalId, accepted.value.messageId, "worker-1");
+      const outcome = repo.recordOutcome({
+        intervalId: accepted.value.intervalId,
+        messageId: accepted.value.messageId,
+        workerInstanceId: "worker-1",
+        correlationId: "corr-config",
+        status: "completed",
+        capturedText: "config done",
+        captureTruncated: false,
+      });
+      if (!outcome.ok) throw new Error("outcome failed");
+      const report = outcome.value;
+      db.close();
+
+      const shortEnv = {
+        DSH_PI_REPORT_ACK_TIMEOUT_MS: "1",
+        DSH_PI_REPORT_RETRY_BASE_MS: "1",
+        DSH_PI_REPORT_RETRY_MAX_MS: "1",
+        DSH_PI_WORKER_REGISTER_TIMEOUT_MS: "1000",
+      };
+      const shortStart = runCli(["hub", "start"], shortHome, shortEnv);
+      expect(shortStart.status).toBe(0);
+      const shortRuntime = readRuntimeFile(shortPaths.runtimeFile);
+      expect(shortRuntime).toBeDefined();
+      pids.push(shortRuntime!.pid);
+
+      const client = await HubIpcClient.connect({
+        pipeName: shortRuntime!.pipeName,
+        token: shortRuntime!.token,
+        clientKind: "dsh-plugin",
+        timeoutMs: 5000,
+      });
+      const deliveries: ReportDeliverFrame[] = [];
+      const off = client.onFrame((frame) => {
+        if (frame.type === "report.deliver") deliveries.push(frame);
+      });
+      try {
+        client.sendFrame({ type: "session.available", dshSessionIds: ["dsh-config"] });
+        const deadline = Date.now() + 3000;
+        while (deliveries.length < 2 && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        expect(deliveries.length).toBeGreaterThanOrEqual(2);
+        expect(deliveries[0]!.reportId).toBe(report.report_id);
+        expect(deliveries[1]!.reportId).toBe(report.report_id);
+        expect(deliveries[0]!.deliveryMessageId).toBe(report.delivery_message_id);
+        expect(deliveries[1]!.deliveryMessageId).toBe(report.delivery_message_id);
+        expect(deliveries[0]!.attemptId).not.toBe(deliveries[1]!.attemptId);
+        expect(deliveries[0]!.text).toBe("config done");
+      } finally {
+        off();
+        client.close();
+      }
+      const shortStop = runCli(["hub", "stop"], shortHome, shortEnv);
+      expect(shortStop.status).toBe(0);
+      expect(fs.existsSync(shortPaths.runtimeFile)).toBe(false);
+
+      const invalidHome = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-pi-cli-config-bad-"));
+      homes.push(invalidHome);
+      const invalidPaths = resolveHubPaths({ [HUB_HOME_ENV]: invalidHome });
+      const invalidCases: Array<Record<string, string>> = [
+        {
+          DSH_PI_REPORT_RETRY_BASE_MS: "60000",
+          DSH_PI_REPORT_RETRY_MAX_MS: "59999",
+        },
+        { DSH_PI_REPORT_ACK_TIMEOUT_MS: "0" },
+        { DSH_PI_REPORT_RETRY_BASE_MS: "-1" },
+        { DSH_PI_REPORT_RETRY_MAX_MS: "1.5" },
+        { DSH_PI_WORKER_REGISTER_TIMEOUT_MS: "not-a-number" },
+        { DSH_PI_REPORT_ACK_TIMEOUT_MS: "300001" },
+        { DSH_PI_REPORT_RETRY_MAX_MS: "999999999999999999999999999999999999" },
+      ];
+      for (const invalidEnv of invalidCases) {
+        const start = runCli(["hub", "start"], invalidHome, invalidEnv);
+        expect(start.status).toBe(1);
+        expect(start.stderr).toContain("hub start failed");
+        expect(fs.existsSync(invalidPaths.runtimeFile)).toBe(false);
+        const serve = runCli(["hub", "__serve"], invalidHome, invalidEnv);
+        expect(serve.status).toBe(1);
+        expect(fs.existsSync(invalidPaths.runtimeFile)).toBe(false);
       }
     },
     40000,

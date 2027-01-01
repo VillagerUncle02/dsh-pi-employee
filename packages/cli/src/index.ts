@@ -2,8 +2,14 @@
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { systemClock } from "@dsh-pi-employee/contracts";
-import { PipeAlreadyRunningError, resolveHubPaths, startHubService } from "@dsh-pi-employee/hub";
+import { systemClock, systemTimers } from "@dsh-pi-employee/contracts";
+import {
+  parseHubConfig,
+  PipeAlreadyRunningError,
+  resolveHubPaths,
+  startHubService,
+  type HubService,
+} from "@dsh-pi-employee/hub";
 
 import {
   formatHubStatus,
@@ -52,13 +58,24 @@ function rangeErrorMessage(error: unknown): string | undefined {
 }
 
 async function runHubServe(env: Record<string, string | undefined>): Promise<number> {
-  const paths = resolveHubPaths(env);
-  let service;
+  let service: HubService;
   try {
-    service = await startHubService({ home: paths.home, clock: systemClock });
+    const paths = resolveHubPaths(env);
+    const config = parseHubConfig(env);
+    service = await startHubService({
+      home: paths.home,
+      clock: systemClock,
+      timers: systemTimers,
+      config,
+    });
   } catch (error) {
     if (error instanceof PipeAlreadyRunningError) {
       return 0;
+    }
+    const rangeMessage = rangeErrorMessage(error);
+    if (rangeMessage) {
+      process.stderr.write(`dsh-pi: hub start failed: ${rangeMessage}\n`);
+      return 1;
     }
     process.stderr.write("dsh-pi: hub service failed to start.\n");
     return 1;

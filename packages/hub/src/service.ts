@@ -1,13 +1,11 @@
-import { randomUUID } from "node:crypto";
+import { systemClock, systemTimers, type Clock, type Timers } from "@dsh-pi-employee/contracts";
 
-import { PROTOCOL_VERSION, systemClock, type Clock } from "@dsh-pi-employee/contracts";
-
-import { HubRouter } from "./router.js";
-import { ensureHubDirectories, HUB_HOME_ENV, resolveHubPaths, type HubPaths } from "./paths.js";
-import { openHubDatabase } from "./db.js";
-import { HubRepository } from "./repository.js";
+import { DEFAULT_HUB_CONFIG, type HubConfig } from "./config.js";
+import { createHub, type Hub } from "./create-hub.js";
+import { HUB_HOME_ENV, resolveHubPaths, type HubPaths } from "./paths.js";
 import { deterministicHubPipeName, Win32PipeServer } from "./pipe-server.js";
-import { generateLocalToken } from "./runtime-file.js";
+import type { HubRepository } from "./repository.js";
+import type { HubRouter } from "./router.js";
 import {
   readRuntimeFile,
   removeRuntimeFile,
@@ -19,6 +17,8 @@ import type { TransportConnection } from "./transport.js";
 export interface HubServiceOptions {
   readonly home: string;
   readonly clock?: Clock;
+  readonly timers?: Timers;
+  readonly config?: HubConfig;
 }
 
 export interface HubService {
@@ -34,6 +34,8 @@ export interface HubService {
 export async function startHubService(options: HubServiceOptions): Promise<HubService> {
   const paths = resolveHubPaths({ [HUB_HOME_ENV]: options.home });
   const clock = options.clock ?? systemClock;
+  const timers = options.timers ?? systemTimers;
+  const config = options.config ?? DEFAULT_HUB_CONFIG;
   const pipeName = deterministicHubPipeName();
   const server = new Win32PipeServer({ pipeName });
   const pendingConnections: TransportConnection[] = [];
@@ -47,45 +49,7 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
     else pendingConnections.push(connection);
   });
 
-  let db: ReturnType<typeof openHubDatabase> | undefined;
-  let repository: HubRepository | undefined;
-  try {
-    ensureHubDirectories(paths);
-    db = openHubDatabase(paths.databasePath, { nowMs: clock.now() });
-    repository = new HubRepository(db, { clock });
-    // Startup recovery completes before any queued/pre-existing client frame is processed.
-    try {
-      repository.recoverInterrupted();
-    } catch {
-      throw new Error("hub startup recovery failed");
-    }
-  } catch (error) {
-    await server.close().catch(() => undefined);
-    if (db !== undefined) {
-      try {
-        db.close();
-      } catch {
-        // Best-effort cleanup.
-      }
-    }
-    throw error;
-  }
-  if (!db || !repository) {
-    await server.close().catch(() => undefined);
-    throw new Error("hub startup failed");
-  }
-  const database = db;
-  const hubRepository = repository;
-
-  const hubInstanceId = randomUUID();
-  const token = generateLocalToken();
-  const runtimeInfo: HubRuntimeInfo = {
-    protocolVersion: PROTOCOL_VERSION,
-    pipeName,
-    token,
-    hubInstanceId,
-    pid: process.pid,
-  };
+  let hub: Hub | undefined;
   let runtimeWritten = false;
   let closePromise: Promise<void> | undefined;
   let resolveStopped: (() => void) | undefined;
@@ -104,7 +68,7 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
       if (runtimeWritten) {
         try {
           const current = readRuntimeFile(paths.runtimeFile);
-          if (current?.hubInstanceId === hubInstanceId) {
+          if (current?.hubInstanceId === hub?.runtimeInfo.hubInstanceId) {
             removeRuntimeFile(paths.runtimeFile);
           }
         } catch {
@@ -117,7 +81,7 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
         // Best-effort transport cleanup.
       }
       try {
-        database.close();
+        hub?.close();
       } catch {
         // Best-effort database cleanup.
       }
@@ -127,24 +91,29 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
     return closePromise;
   };
 
-  const router = new HubRouter({
-    token,
-    hubInstanceId,
-    repository: hubRepository,
-    stopHooks: {
-      hasActiveWork: () => hubRepository.hasActiveIntervals(),
-      shutdownWorkers: async () => Promise.resolve(),
-      closeAttachClients: async () => Promise.resolve(),
-    },
-    onStopped: () => {
-      // Let the hub.stop.result frame reach the client before teardown.
-      stopTimer = setTimeout(() => {
-        stopTimer = undefined;
-        void close();
-      }, 75);
-      stopTimer.unref();
-    },
-  });
+  const scheduleShutdown = (): void => {
+    // Let the hub.stop.result frame reach the client before teardown.
+    stopTimer = setTimeout(() => {
+      stopTimer = undefined;
+      void close();
+    }, 75);
+    stopTimer.unref();
+  };
+
+  try {
+    hub = createHub({
+      home: paths.home,
+      clock,
+      timers,
+      config,
+      onStopped: scheduleShutdown,
+    });
+  } catch (error) {
+    await server.close().catch(() => undefined);
+    throw error;
+  }
+  const activeHub = hub;
+  const runtimeInfo = activeHub.runtimeInfo;
 
   try {
     writeRuntimeFileAtomically(paths.runtimeFile, runtimeInfo);
@@ -155,17 +124,17 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
   }
 
   handlerRef.current = (connection) => {
-    router.handleConnection(connection);
+    activeHub.router.handleConnection(connection);
   };
   for (const connection of pendingConnections.splice(0)) {
-    router.handleConnection(connection);
+    activeHub.router.handleConnection(connection);
   }
 
   return {
-    paths,
+    paths: activeHub.paths,
     runtimeInfo,
-    repository: hubRepository,
-    router,
+    repository: activeHub.repository,
+    router: activeHub.router,
     server,
     stopped,
     close,

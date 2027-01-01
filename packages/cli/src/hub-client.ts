@@ -16,6 +16,7 @@ import {
   HubIpcClient,
   HubIpcClientError,
   HUB_HOME_ENV,
+  parseHubConfig,
   readRuntimeFile,
   resolveHubPaths,
   type HubRuntimeInfo,
@@ -198,6 +199,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<StartHubR
     ...(options.env ?? {}),
   };
   const paths = resolveHubPaths(env);
+  parseHubConfig(env);
   const clock = options.clock ?? systemClock;
   const timers = options.timers ?? systemTimers;
   const timeoutMs = options.readyTimeoutMs ?? DEFAULT_HUB_READY_TIMEOUT_MS;
