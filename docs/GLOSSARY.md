@@ -48,9 +48,21 @@ _Avoid_: 镜像事件流、resume
 当前唯一被允许向 PTY 发送原始键盘输入并决定终端尺寸的 TUI attach 客户端。其他附着者只读；DSH 经 extension 注入的消息不属于原始键盘输入，不受 Controller 限制。
 _Avoid_: 管理员、owner
 
+**DSH interval（DSH 工作轮次）**:
+被一个 DSH session 见证的一段连续 PI 忙碌周期：从开始处理输入，到 PI 经 `agent_settled` 回到 idle 并结算一次终态报告。期间无论由 DSH、人还是 PI 自身推进，都属于同一个 interval；取消只撤销其内 DSH 来源的待执行工作。
+_Avoid_: 把每次模型生成、每个工具调用或整份 PI session 当成一个 interval
+
+**Human attention required（需人处理）**:
+Hub-managed PI worker 因尚未解决的 project trust 或需要人回答的 extension 对话框而等待人工处理的状态或控制通知。它不是 failed 或 completed，也不授权 DSH、hub 或 bridge 代替人确认；无法可靠识别的第三方提示不能被宣称已自动检测。
+_Avoid_: 自动批准、把等待人工当成正常进度、直接记为 failed
+
 **Shared thread log（共享聊天室）**:
 每个 PI thread 独有一份由 hub 持久保存的追加式记录，包含 DSH、PI 与人之间可见的发言及任务级系统事件，独立于任何一方的模型上下文与原生 transcript。
 _Avoid_: 群聊上下文、压缩摘要、PI session 文件
+
+**Diagnostic log（诊断日志）**:
+系统为本地排障与运行审计产生的运行事件记录，与承载协作发言和任务事实的 Shared thread log 是两类数据。它有独立的受众、内容和保留策略，不作为协作发言自动进入模型上下文。
+_Avoid_: 把 Shared thread log 简称为日志、把诊断日志当作聊天室
 
 **History restore（历史回填）**:
 把共享聊天室的一段有界旧记录重新放入某个参与者的当前上下文。按需读取是显式工具调用；自动回填是否发生、在哪些边界发生、最多带多少条由配置决定，不是聊天室的固有行为。

@@ -4,4 +4,5 @@
 
 - **DSH 专属 Worker 面板。** 第一版在 DSH 现有侧边栏终端用 `dsh-pi attach <thread>` 查看完整 TUI。后续增加 Worker 列表、状态、点击附着/接管、只读缩略视图等专属面板；面板是终端核心稳定后的增强，不替代现有终端附着。
 - **WSL/Linux/macOS 的 PTY 后端。** 第一版 Windows-only，内部保留可替换 PTY 接口；后续补 POSIX PTY、终端兼容与验收。
+- **自动历史回填与 billion-context 适配。** 第一版只交付按需历史查询与导出，不暴露 `after-context-loss`／`every-turn` 或未验证的自动适配。PI 侧先验证真正的请求级注入及持续有效；DSH 侧仅在宿主提供非持久请求级机制并通过契约测试后评估；billion-context 先验证与目标 DSH 版本的加载与压缩信号兼容性。各项以独立 change 进入。
 - 其余未来想法在正式收敛为设计前先追加到本清单，避免只存在于对话里。
