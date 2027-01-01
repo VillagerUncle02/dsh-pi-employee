@@ -15,3 +15,4 @@ export * from "./service.js";
 export * from "./scheduler.js";
 export * from "./config.js";
 export * from "./create-hub.js";
+export * from "./trust.js";
