@@ -22,8 +22,10 @@ import {
   HubIpcClient,
   HubPtyHost,
   startHubService,
+  type HubPtyExit,
   type WorkerCommandResolver,
   type WorkerPtyFactory,
+  type WorkerPtyHost,
 } from "../../packages/hub/dist/index.js";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -140,6 +142,25 @@ export default async function providerExtension(pi) {
 }
 `;
 
+const TEST_EXTENSION_SOURCE = String.raw`
+export default function testExtension(pi) {
+  const mode = process.env.DSH_PI_TEST_EXTENSION_MODE;
+  const delay = Number(process.env.DSH_PI_TEST_DELAY_MS || "0");
+  if (mode === "delay-settle") {
+    pi.on("agent_settled", async () => {
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    });
+  }
+  if (mode === "delay-input") {
+    pi.on("input", async (event) => {
+      if (event.source === "extension" && delay > 0) {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    });
+  }
+}
+`;
+
 interface HarnessOptions {
   readonly includeBridge: boolean;
   readonly registerTimeoutMs?: number;
@@ -147,6 +168,9 @@ interface HarnessOptions {
   readonly responseModes?: readonly string[];
   readonly persistSessions?: boolean;
   readonly withLogger?: boolean;
+  readonly extensionMode?: "delay-settle" | "delay-input";
+  readonly delayMs?: number;
+  readonly terminateDelayMs?: number;
 }
 
 interface E2EHarness {
@@ -213,6 +237,8 @@ async function createE2EHarness(options: HarnessOptions): Promise<E2EHarness> {
   const workspace = path.join(root, "workspace");
   const agentDir = path.join(root, "agent");
   const providerExtension = path.join(root, "provider-extension.js");
+  const testExtension =
+    options.extensionMode === undefined ? undefined : path.join(root, "test-extension.js");
   const providerLog = path.join(root, "provider.ndjson");
   const home = path.join(root, "hub-home");
   const logsRoot = path.join(home, "logs");
@@ -222,13 +248,40 @@ async function createE2EHarness(options: HarnessOptions): Promise<E2EHarness> {
   fs.mkdirSync(workspace, { recursive: true });
   fs.mkdirSync(agentDir, { recursive: true });
   fs.writeFileSync(providerExtension, PROVIDER_SOURCE, "utf8");
+  if (testExtension !== undefined) {
+    fs.writeFileSync(testExtension, TEST_EXTENSION_SOURCE, "utf8");
+  }
 
   const modes = [...(options.responseModes ?? ["normal"])];
   const ptys: HubPtyHost[] = [];
-  const createWorkerPty: WorkerPtyFactory = (ptyOptions) => {
+  const createWorkerPty: WorkerPtyFactory = (ptyOptions): WorkerPtyHost => {
     const pty = new HubPtyHost(ptyOptions);
     ptys.push(pty);
-    return pty;
+    if (options.terminateDelayMs === undefined) return pty;
+    let terminatePromise: Promise<HubPtyExit> | undefined;
+    const delayed: WorkerPtyHost = {
+      get cols(): number {
+        return pty.cols;
+      },
+      get rows(): number {
+        return pty.rows;
+      },
+      onOutput: (listener) => pty.onOutput(listener),
+      onExit: (listener) => pty.onExit(listener),
+      write: (data) => pty.write(data),
+      resize: (cols, rows) => pty.resize(cols, rows),
+      terminate: () => {
+        if (terminatePromise === undefined) {
+          terminatePromise = new Promise<HubPtyExit>((resolve) => {
+            setTimeout(() => {
+              void pty.terminate().then(resolve);
+            }, options.terminateDelayMs);
+          });
+        }
+        return terminatePromise;
+      },
+    };
+    return delayed;
   };
   const envUsed: Array<Record<string, string | undefined>> = [];
   const resolver: WorkerCommandResolver = (request) => {
@@ -257,6 +310,7 @@ async function createE2EHarness(options: HarnessOptions): Promise<E2EHarness> {
       "--no-skills",
       "--extension",
       providerExtension,
+      ...(testExtension !== undefined ? ["--extension", testExtension] : []),
       ...(options.includeBridge ? ["--extension", request.bridgeEntry] : []),
       "--provider",
       "bridge-test-faux",
@@ -264,6 +318,10 @@ async function createE2EHarness(options: HarnessOptions): Promise<E2EHarness> {
       "bridge-test-faux-1",
     ];
     const env = baseWorkerEnv(agentDir, providerLog, mode, secret);
+    if (options.extensionMode !== undefined) {
+      env.DSH_PI_TEST_EXTENSION_MODE = options.extensionMode;
+      env.DSH_PI_TEST_DELAY_MS = String(options.delayMs ?? 1000);
+    }
     envUsed.push(env);
     return {
       file: process.execPath,
@@ -813,4 +871,210 @@ describe("pi-worker real PI + hub E2E", () => {
     expect(logText).not.toContain('"stack"');
     client.close();
   }, 120000);
+
+  it("fails a running interval with BRIDGE_DISCONNECTED and never replays after real PI TUI /reload", async () => {
+    const harness = await createE2EHarness({
+      includeBridge: true,
+      withLogger: true,
+      extensionMode: "delay-settle",
+      delayMs: 3000,
+      terminateDelayMs: 4000,
+    });
+    const client = await connectDsh(harness);
+    const dshSessionId = `dsh-session-${randomUUID()}`;
+    await announceSession(client, dshSessionId);
+
+    const reportPromise = nextReportDelivery(
+      client,
+      (frame) => frame.dshSessionId === dshSessionId,
+      30000,
+    );
+    const delegation = await sendDelegation(client, {
+      workdir: harness.workspace,
+      dshSessionId,
+      content: "MODE_ACTIVE_RELOAD_TASK",
+    });
+    // Wait for the model request, then let the controlled delayed agent_settled
+    // handler hold the active DSH interval while PI is already non-streaming.
+    await waitFor(
+      () =>
+        fs.existsSync(harness.providerLog) &&
+        fs.readFileSync(harness.providerLog, "utf8").includes("MODE_ACTIVE_RELOAD_TASK")
+          ? true
+          : undefined,
+      15000,
+      "active model request",
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 600));
+    const pty = harness.ptys[0];
+    if (!pty) throw new Error("missing active worker PTY");
+    pty.write("/reload\r");
+
+    const delivery = await reportPromise;
+    expect(delivery).toMatchObject({
+      status: "failed",
+      text: "",
+      truncated: false,
+      diagnostic: {
+        code: "BRIDGE_DISCONNECTED",
+        summary: "PI bridge connection was lost.",
+      },
+    });
+    expect(delivery.threadId).toBe(delegation.threadId);
+    const report = harness.service.repository.getReport(delivery.reportId);
+    expect(report).toMatchObject({
+      status: "failed",
+      diagnostic_code: "BRIDGE_DISCONNECTED",
+      diagnostic_summary: "PI bridge connection was lost.",
+    });
+    expect(harness.service.repository.getIntervalByThread(delegation.threadId)?.state).toBe(
+      "failed",
+    );
+    expect(harness.service.repository.getThread(delegation.threadId)?.status).toBe("retired");
+    client.sendFrame({
+      type: "report.ack",
+      attemptId: delivery.attemptId,
+      reportId: delivery.reportId,
+      deliveryMessageId: delivery.deliveryMessageId,
+    });
+    await waitFor(
+      () => {
+        const current = harness.service.repository.getReport(delivery.reportId);
+        return current && current.delivered_at !== null ? current : undefined;
+      },
+      10000,
+      "active reload report ack",
+    );
+
+    // The reload's new bridge extension tries to register while the old worker
+    // is retired; the hub rejects it (observed as worker.frame_ignored).
+    await waitFor(
+      () => {
+        const text = fs.readFileSync(harness.loggerFile, "utf8");
+        return text.includes("worker.frame_ignored") && text.includes("retired_worker")
+          ? true
+          : undefined;
+      },
+      10000,
+      "retired worker re-registration rejection",
+    );
+    // The old task triggered exactly one model request. While the PTY is kept
+    // live briefly, a human prompt in the reloaded PI must not create a DSH
+    // report or revive the old interval.
+    const requestsBeforeHuman = fs.readFileSync(harness.providerLog, "utf8").trim().split("\n");
+    expect(requestsBeforeHuman).toHaveLength(1);
+    pty.write("HUMAN_AFTER_RELOAD_TASK\r");
+    await waitFor(
+      () =>
+        fs.readFileSync(harness.providerLog, "utf8").includes("HUMAN_AFTER_RELOAD_TASK")
+          ? true
+          : undefined,
+      10000,
+      "human prompt after reload",
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 500));
+    expect(harness.service.repository.getReportByInterval(delivery.intervalId)?.report_id).toBe(
+      delivery.reportId,
+    );
+    expect(harness.service.repository.listPendingReports()).toHaveLength(0);
+    await waitFor(
+      () => (pty.hasExited ? true : undefined),
+      15000,
+      "reloaded active worker PTY exit",
+    );
+    const logText = fs.readFileSync(harness.loggerFile, "utf8");
+    expect(logText).toContain("worker.bridge_disconnected");
+    expect(logText).toContain("worker.retired");
+    expect(logText).toContain("worker.task_accepted");
+    client.close();
+  }, 60000);
+
+  it("clears pending injection and never accepts, replays, or requests a model after real PI TUI /reload in the pending window", async () => {
+    const harness = await createE2EHarness({
+      includeBridge: true,
+      withLogger: true,
+      extensionMode: "delay-input",
+      delayMs: 2500,
+    });
+    const client = await connectDsh(harness);
+    const dshSessionId = `dsh-session-${randomUUID()}`;
+    await announceSession(client, dshSessionId);
+
+    const reportPromise = nextReportDelivery(
+      client,
+      (frame) => frame.dshSessionId === dshSessionId,
+      30000,
+    );
+    const delegation = await sendDelegation(client, {
+      workdir: harness.workspace,
+      dshSessionId,
+      content: "MODE_PENDING_RELOAD_TASK",
+    });
+    // Wait until the hub offered worker.task; the controlled input extension
+    // holds PI preflight while session.isStreaming stays false.
+    await waitFor(
+      () =>
+        fs.existsSync(harness.loggerFile) &&
+        fs.readFileSync(harness.loggerFile, "utf8").includes("worker.task_offered")
+          ? true
+          : undefined,
+      15000,
+      "worker.task offered",
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    const pty = harness.ptys[0];
+    if (!pty) throw new Error("missing pending worker PTY");
+    pty.write("/reload\r");
+
+    const delivery = await reportPromise;
+    expect(delivery).toMatchObject({
+      status: "failed",
+      text: "",
+      truncated: false,
+      diagnostic: {
+        code: "BRIDGE_DISCONNECTED",
+        summary: "PI bridge connection was lost.",
+      },
+    });
+    expect(delivery.threadId).toBe(delegation.threadId);
+    expect(harness.service.repository.getIntervalByThread(delegation.threadId)?.state).toBe(
+      "failed",
+    );
+    expect(harness.service.repository.getThread(delegation.threadId)?.status).toBe("retired");
+    client.sendFrame({
+      type: "report.ack",
+      attemptId: delivery.attemptId,
+      reportId: delivery.reportId,
+      deliveryMessageId: delivery.deliveryMessageId,
+    });
+    await waitFor(
+      () => {
+        const current = harness.service.repository.getReport(delivery.reportId);
+        return current && current.delivered_at !== null ? current : undefined;
+      },
+      10000,
+      "pending reload report ack",
+    );
+
+    // Wait past the bridge's 5s confirmation window: no PI_INPUT_FAILED, no
+    // late taskAccepted/outcome, no model request, and no second report.
+    await new Promise<void>((resolve) => setTimeout(resolve, 5500));
+    expect(fs.existsSync(harness.providerLog)).toBe(false);
+    expect(harness.service.repository.getReportByInterval(delivery.intervalId)?.report_id).toBe(
+      delivery.reportId,
+    );
+    expect(harness.service.repository.listPendingReports()).toHaveLength(0);
+    await waitFor(
+      () => (pty.hasExited ? true : undefined),
+      10000,
+      "reloaded pending worker PTY exit",
+    );
+    const logText = fs.readFileSync(harness.loggerFile, "utf8");
+    expect(logText).toContain("worker.task_offered");
+    expect(logText).not.toContain("worker.task_accepted");
+    expect(logText).not.toContain("PI_INPUT_FAILED");
+    expect(logText).toContain("worker.bridge_disconnected");
+    expect(logText).toContain("worker.retired");
+    client.close();
+  }, 60000);
 });
