@@ -11,11 +11,17 @@ import {
 
 import type { BridgeEnvConfig } from "./env.js";
 import type {
+  BridgeAgentSettledEvent,
+  BridgeBeforeAgentStartEvent,
   BridgeConnection,
+  BridgeInputEvent,
+  BridgeMessageEndEvent,
   BridgePorts,
   BridgeRuntime,
   BridgeSessionShutdownEvent,
   BridgeSessionStartEvent,
+  BridgeTurnEndEvent,
+  BridgeUiPromptEvent,
 } from "./ports.js";
 
 export const BRIDGE_CONNECT_TIMEOUT_MS = 5000;
@@ -218,6 +224,7 @@ export interface PiExtensionContextLike {
     getCwd?: () => string;
   };
   isIdle?: () => boolean;
+  hasPendingMessages?: () => boolean;
 }
 
 export interface PiExtensionApiLike {
@@ -250,6 +257,21 @@ function callStringMethod(
   }
 }
 
+function callBooleanMethod(
+  record: Record<string, unknown> | undefined,
+  key: string,
+): boolean | undefined {
+  if (!record) return undefined;
+  const method = record[key];
+  if (typeof method !== "function") return undefined;
+  try {
+    const result: unknown = (method as (...args: unknown[]) => unknown).call(record);
+    return typeof result === "boolean" ? result : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function extractSessionStart(event: unknown, ctx: unknown): BridgeSessionStartEvent | undefined {
   const context = asRecord(ctx);
   if (!context) return undefined;
@@ -274,26 +296,214 @@ function extractShutdownReason(event: unknown): BridgeSessionShutdownEvent {
   return reason !== undefined ? { reason } : {};
 }
 
+function extractInput(event: unknown): BridgeInputEvent | undefined {
+  const record = asRecord(event);
+  if (!record) return undefined;
+  const source = record.source;
+  if (source !== "interactive" && source !== "rpc" && source !== "extension") return undefined;
+  if (typeof record.text !== "string") return undefined;
+  const streamingBehavior =
+    record.streamingBehavior === "steer" || record.streamingBehavior === "followUp"
+      ? record.streamingBehavior
+      : undefined;
+  return {
+    text: record.text,
+    source,
+    ...(streamingBehavior !== undefined ? { streamingBehavior } : {}),
+  };
+}
+
+function extractBeforeAgentStart(event: unknown): BridgeBeforeAgentStartEvent | undefined {
+  const record = asRecord(event);
+  if (!record) return undefined;
+  const messageType = record.messageType;
+  if (messageType !== "user" && messageType !== "custom") return undefined;
+  const prompt = typeof record.prompt === "string" ? record.prompt : undefined;
+  return {
+    messageType,
+    ...(prompt !== undefined ? { prompt } : {}),
+  };
+}
+
+function extractAssistantText(record: Record<string, unknown>): string | undefined {
+  const content = record.content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      parts.push(block);
+      continue;
+    }
+    const blockRecord = asRecord(block);
+    if (!blockRecord) continue;
+    if (blockRecord.type === "text" && typeof blockRecord.text === "string") {
+      parts.push(blockRecord.text);
+    }
+  }
+  return parts.join("");
+}
+
+interface NormalizedMessage {
+  readonly role: string;
+  readonly stopReason?: string;
+  readonly errorMessage?: string;
+  readonly text?: string;
+}
+
+function extractMessage(value: unknown): NormalizedMessage | undefined {
+  const record = asRecord(value);
+  if (!record || typeof record.role !== "string") return undefined;
+  const stopReason = typeof record.stopReason === "string" ? record.stopReason : undefined;
+  const errorMessage = typeof record.errorMessage === "string" ? record.errorMessage : undefined;
+  const text = record.role === "assistant" ? extractAssistantText(record) : undefined;
+  return {
+    role: record.role,
+    ...(stopReason !== undefined ? { stopReason } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
+    ...(text !== undefined ? { text } : {}),
+  };
+}
+
+function extractMessageEnd(event: unknown): BridgeMessageEndEvent | undefined {
+  const record = asRecord(event);
+  if (!record) return undefined;
+  const message = extractMessage(record.message);
+  if (!message) return undefined;
+  return { message };
+}
+
+function extractTurnEnd(event: unknown): BridgeTurnEndEvent | undefined {
+  const record = asRecord(event);
+  if (!record) return undefined;
+  if (typeof record.turnIndex !== "number") return undefined;
+  const message = extractMessage(record.message);
+  if (!message) return undefined;
+  return { turnIndex: record.turnIndex, message };
+}
+
+function extractAgentSettled(event: unknown): BridgeAgentSettledEvent | undefined {
+  const record = asRecord(event);
+  if (!record) return undefined;
+  if (typeof record.aborted !== "boolean") return undefined;
+  return { aborted: record.aborted };
+}
+
+function extractUiPrompt(event: unknown): BridgeUiPromptEvent | undefined {
+  const record = asRecord(event);
+  if (!record) return undefined;
+  const kind = record.kind;
+  if (
+    kind !== "select" &&
+    kind !== "confirm" &&
+    kind !== "input" &&
+    kind !== "editor" &&
+    kind !== "custom"
+  ) {
+    return undefined;
+  }
+  return { kind };
+}
+
 export function createPiHostAdapter(
   pi: PiExtensionApiLike,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): BridgePorts {
   const rawEnv = { ...env };
+  let latestContext: unknown;
+
+  const register = (
+    eventName: string,
+    handler: (event: unknown, ctx: unknown) => void,
+  ): (() => void) => {
+    const unsubscribe = pi.on(eventName, (event, ctx) => {
+      if (ctx !== undefined) latestContext = ctx;
+      handler(event, ctx);
+    });
+    return normalizeUnsubscribe(unsubscribe);
+  };
+
   return {
     env: rawEnv,
     onSessionStart(handler) {
       const unsubscribe = pi.on("session_start", async (event, ctx) => {
+        if (ctx !== undefined) latestContext = ctx;
         const start = extractSessionStart(event, ctx);
         if (!start) return;
-        await handler(start);
+        try {
+          await handler(start);
+        } catch {
+          // Session startup must not fail PI when the hub is unavailable.
+        }
       });
       return normalizeUnsubscribe(unsubscribe);
     },
     onSessionShutdown(handler) {
       const unsubscribe = pi.on("session_shutdown", async (event) => {
-        await handler(extractShutdownReason(event));
+        try {
+          await handler(extractShutdownReason(event));
+        } catch {
+          // Shutdown cleanup is best effort.
+        }
       });
       return normalizeUnsubscribe(unsubscribe);
+    },
+    onInput(handler) {
+      return register("input", (event) => {
+        const input = extractInput(event);
+        if (input) handler(input);
+      });
+    },
+    onBeforeAgentStart(handler) {
+      return register("before_agent_start", (event) => {
+        const start = extractBeforeAgentStart(event);
+        if (start) handler(start);
+      });
+    },
+    onMessageEnd(handler) {
+      return register("message_end", (event) => {
+        const message = extractMessageEnd(event);
+        if (message) handler(message);
+      });
+    },
+    onTurnEnd(handler) {
+      return register("turn_end", (event) => {
+        const turn = extractTurnEnd(event);
+        if (turn) handler(turn);
+      });
+    },
+    onAgentSettled(handler) {
+      return register("agent_settled", (event) => {
+        const settled = extractAgentSettled(event);
+        if (settled) handler(settled);
+      });
+    },
+    onUiPromptStart(handler) {
+      return register("ui_prompt_start", (event) => {
+        const prompt = extractUiPrompt(event);
+        if (prompt) handler(prompt);
+      });
+    },
+    onUiPromptEnd(handler) {
+      return register("ui_prompt_end", (event) => {
+        const prompt = extractUiPrompt(event);
+        if (prompt) handler(prompt);
+      });
+    },
+    isIdle() {
+      const context = asRecord(latestContext);
+      if (!context) return true;
+      const idle = callBooleanMethod(context, "isIdle");
+      if (idle === false) return false;
+      const pending = callBooleanMethod(context, "hasPendingMessages");
+      if (pending === true) return false;
+      return true;
+    },
+    sendUserMessage(content) {
+      if (typeof pi.sendUserMessage !== "function") {
+        throw new Error("PI sendUserMessage is unavailable");
+      }
+      pi.sendUserMessage(content, { expandPromptTemplates: false });
     },
     connect(config, runtime) {
       return connectBridge(config, runtime);
