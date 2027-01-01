@@ -14,6 +14,7 @@ import {
   writeRuntimeFileAtomically,
   type HubRuntimeInfo,
 } from "./runtime-file.js";
+import type { TransportConnection } from "./transport.js";
 
 export interface HubServiceOptions {
   readonly home: string;
@@ -33,12 +34,51 @@ export interface HubService {
 export async function startHubService(options: HubServiceOptions): Promise<HubService> {
   const paths = resolveHubPaths({ [HUB_HOME_ENV]: options.home });
   const clock = options.clock ?? systemClock;
-  ensureHubDirectories(paths);
-  const db = openHubDatabase(paths.databasePath, { nowMs: clock.now() });
-  const repository = new HubRepository(db, { clock });
+  const pipeName = deterministicHubPipeName();
+  const server = new Win32PipeServer({ pipeName });
+  const pendingConnections: TransportConnection[] = [];
+  const handlerRef: { current?: (connection: TransportConnection) => void } = {};
+
+  // Bind the exclusive user pipe before touching SQLite or runtime state. A
+  // concurrent second hub entry fails here and must not run recovery against
+  // the first hub's live database.
+  await server.start((connection) => {
+    if (handlerRef.current) handlerRef.current(connection);
+    else pendingConnections.push(connection);
+  });
+
+  let db: ReturnType<typeof openHubDatabase> | undefined;
+  let repository: HubRepository | undefined;
+  try {
+    ensureHubDirectories(paths);
+    db = openHubDatabase(paths.databasePath, { nowMs: clock.now() });
+    repository = new HubRepository(db, { clock });
+    // Startup recovery completes before any queued/pre-existing client frame is processed.
+    try {
+      repository.recoverInterrupted();
+    } catch {
+      throw new Error("hub startup recovery failed");
+    }
+  } catch (error) {
+    await server.close().catch(() => undefined);
+    if (db !== undefined) {
+      try {
+        db.close();
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    throw error;
+  }
+  if (!db || !repository) {
+    await server.close().catch(() => undefined);
+    throw new Error("hub startup failed");
+  }
+  const database = db;
+  const hubRepository = repository;
+
   const hubInstanceId = randomUUID();
   const token = generateLocalToken();
-  const pipeName = deterministicHubPipeName();
   const runtimeInfo: HubRuntimeInfo = {
     protocolVersion: PROTOCOL_VERSION,
     pipeName,
@@ -46,7 +86,6 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
     hubInstanceId,
     pid: process.pid,
   };
-  const server = new Win32PipeServer({ pipeName });
   let runtimeWritten = false;
   let closePromise: Promise<void> | undefined;
   let resolveStopped: (() => void) | undefined;
@@ -78,7 +117,7 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
         // Best-effort transport cleanup.
       }
       try {
-        db.close();
+        database.close();
       } catch {
         // Best-effort database cleanup.
       }
@@ -91,9 +130,9 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
   const router = new HubRouter({
     token,
     hubInstanceId,
-    repository,
+    repository: hubRepository,
     stopHooks: {
-      hasActiveWork: () => repository.hasActiveIntervals(),
+      hasActiveWork: () => hubRepository.hasActiveIntervals(),
       shutdownWorkers: async () => Promise.resolve(),
       closeAttachClients: async () => Promise.resolve(),
     },
@@ -108,35 +147,24 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
   });
 
   try {
-    await server.start((connection) => {
-      router.handleConnection(connection);
-    });
-  } catch (error) {
-    try {
-      db.close();
-    } catch {
-      // Best-effort cleanup.
-    }
-    throw error;
-  }
-
-  try {
     writeRuntimeFileAtomically(paths.runtimeFile, runtimeInfo);
     runtimeWritten = true;
   } catch (error) {
-    await server.close().catch(() => undefined);
-    try {
-      db.close();
-    } catch {
-      // Best-effort cleanup.
-    }
+    await close();
     throw error;
+  }
+
+  handlerRef.current = (connection) => {
+    router.handleConnection(connection);
+  };
+  for (const connection of pendingConnections.splice(0)) {
+    router.handleConnection(connection);
   }
 
   return {
     paths,
     runtimeInfo,
-    repository,
+    repository: hubRepository,
     router,
     server,
     stopped,
