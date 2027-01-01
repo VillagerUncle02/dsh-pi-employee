@@ -3,7 +3,15 @@
   "compilerOptions": {
     "noEmit": true,
     "rootDir": ".",
-    "outDir": "dist-typecheck"
+    "outDir": "dist-typecheck",
+    "paths": {
+      "@dsh-pi-employee/contracts": ["./packages/contracts/src/index.ts"],
+      "@dsh-pi-employee/diagnostics": ["./packages/diagnostics/src/index.ts"],
+      "@dsh-pi-employee/hub": ["./packages/hub/src/index.ts"],
+      "@dsh-pi-employee/cli": ["./packages/cli/src/index.ts"],
+      "dsh-pi-employee": ["./packages/dsh-plugin/src/index.ts"],
+      "@dsh-pi-employee/pi-bridge": ["./packages/pi-bridge/src/index.ts"]
+    }
   },
   "include": [
     "packages/*/src/**/*.ts",

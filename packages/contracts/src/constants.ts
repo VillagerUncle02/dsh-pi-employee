@@ -1,0 +1,53 @@
+export const PROTOCOL_VERSION = 1 as const;
+
+export const PI_TASK_CONFIRM_TIMEOUT_MS = 5000;
+export const DEFAULT_TASK_ACK_FALLBACK_MS = 10000;
+export const DEFAULT_REPORT_ACK_TIMEOUT_MS = 10000;
+export const DEFAULT_REPORT_RETRY_BASE_MS = 250;
+export const DEFAULT_REPORT_RETRY_MAX_MS = 30000;
+export const DEFAULT_WORKER_REGISTER_TIMEOUT_MS = 15000;
+export const DEFAULT_HUB_READY_TIMEOUT_MS = 10000;
+
+export const REPORT_ACK_TIMEOUT_ENV = "DSH_PI_REPORT_ACK_TIMEOUT_MS";
+export const REPORT_RETRY_BASE_ENV = "DSH_PI_REPORT_RETRY_BASE_MS";
+export const REPORT_RETRY_MAX_ENV = "DSH_PI_REPORT_RETRY_MAX_MS";
+export const WORKER_REGISTER_TIMEOUT_ENV = "DSH_PI_WORKER_REGISTER_TIMEOUT_MS";
+
+export const REPORT_ACK_TIMEOUT_BOUNDS = {
+  min: 1,
+  max: 300000,
+  default: DEFAULT_REPORT_ACK_TIMEOUT_MS,
+} as const;
+
+export const REPORT_RETRY_BASE_BOUNDS = {
+  min: 1,
+  max: 60000,
+  default: DEFAULT_REPORT_RETRY_BASE_MS,
+} as const;
+
+export const REPORT_RETRY_MAX_BOUNDS = {
+  min: 1,
+  max: 3600000,
+  default: DEFAULT_REPORT_RETRY_MAX_MS,
+} as const;
+
+export const WORKER_REGISTER_TIMEOUT_BOUNDS = {
+  min: 1000,
+  max: 120000,
+  default: DEFAULT_WORKER_REGISTER_TIMEOUT_MS,
+} as const;
+
+export const MAX_FRAME_BYTES = 1024 * 1024;
+export const REPORT_CAPTURE_MAX_BYTES = 64 * 1024;
+export const REPORT_DELIVERY_MAX_BYTES = 32 * 1024;
+export const PTY_CHUNK_MAX_BYTES = 256 * 1024;
+export const ATTACH_QUEUE_LIMIT_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_TERMINAL_ROWS = 36;
+export const DEFAULT_TERMINAL_COLS = 120;
+
+export const DEFAULT_LOG_LEVEL = "info";
+export const LOG_DEBUG_ENV = "DSH_PI_DEBUG";
+export const LOG_ROTATE_BYTES = 5 * 1024 * 1024;
+export const LOG_ROTATE_GENERATIONS = 3;
+export const LOG_RETENTION_DAYS = 7;
+export const LOG_DIR_MAX_BYTES = 200 * 1024 * 1024;
