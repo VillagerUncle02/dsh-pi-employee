@@ -1,7 +1,9 @@
 import { systemClock, systemTimers, type Clock, type Timers } from "@dsh-pi-employee/contracts";
+import type { DiagnosticLogger } from "@dsh-pi-employee/diagnostics";
 
 import { DEFAULT_HUB_CONFIG, type HubConfig } from "./config.js";
 import { createHub, type Hub } from "./create-hub.js";
+import type { WorkerCommandResolver, WorkerPtyFactory } from "./worker-manager.js";
 import { HUB_HOME_ENV, resolveHubPaths, type HubPaths } from "./paths.js";
 import { deterministicHubPipeName, Win32PipeServer } from "./pipe-server.js";
 import type { HubRepository } from "./repository.js";
@@ -19,6 +21,11 @@ export interface HubServiceOptions {
   readonly clock?: Clock;
   readonly timers?: Timers;
   readonly config?: HubConfig;
+  readonly pipeName?: string;
+  readonly workerBridgeEntry?: string;
+  readonly workerCommandResolver?: WorkerCommandResolver;
+  readonly createWorkerPty?: WorkerPtyFactory;
+  readonly logger?: DiagnosticLogger;
 }
 
 export interface HubService {
@@ -36,7 +43,7 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
   const clock = options.clock ?? systemClock;
   const timers = options.timers ?? systemTimers;
   const config = options.config ?? DEFAULT_HUB_CONFIG;
-  const pipeName = deterministicHubPipeName();
+  const pipeName = options.pipeName ?? deterministicHubPipeName();
   const server = new Win32PipeServer({ pipeName });
   const pendingConnections: TransportConnection[] = [];
   const handlerRef: { current?: (connection: TransportConnection) => void } = {};
@@ -81,6 +88,11 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
         // Best-effort transport cleanup.
       }
       try {
+        await hub?.shutdown();
+      } catch {
+        // Best-effort worker cleanup.
+      }
+      try {
         hub?.close();
       } catch {
         // Best-effort database cleanup.
@@ -106,7 +118,18 @@ export async function startHubService(options: HubServiceOptions): Promise<HubSe
       clock,
       timers,
       config,
+      ...(options.pipeName !== undefined ? { pipeName: options.pipeName } : {}),
       onStopped: scheduleShutdown,
+      ...(options.workerBridgeEntry !== undefined
+        ? { workerBridgeEntry: options.workerBridgeEntry }
+        : {}),
+      ...(options.workerCommandResolver !== undefined
+        ? { workerCommandResolver: options.workerCommandResolver }
+        : {}),
+      ...(options.createWorkerPty !== undefined
+        ? { createWorkerPty: options.createWorkerPty }
+        : {}),
+      ...(options.logger !== undefined ? { logger: options.logger } : {}),
     });
   } catch (error) {
     await server.close().catch(() => undefined);

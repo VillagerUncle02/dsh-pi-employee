@@ -8,6 +8,7 @@ import {
   type Timers,
 } from "@dsh-pi-employee/contracts";
 import type { DatabaseSync } from "node:sqlite";
+import type { DiagnosticLogger } from "@dsh-pi-employee/diagnostics";
 
 import { DEFAULT_HUB_CONFIG, validateHubConfig, type HubConfig } from "./config.js";
 import { openHubDatabase } from "./db.js";
@@ -17,6 +18,11 @@ import { HubRepository } from "./repository.js";
 import { HubRouter, type HubStopHooks } from "./router.js";
 import { generateLocalToken, type HubRuntimeInfo } from "./runtime-file.js";
 import { OutboxDeliveryScheduler } from "./scheduler.js";
+import {
+  WorkerManager,
+  type WorkerCommandResolver,
+  type WorkerPtyFactory,
+} from "./worker-manager.js";
 
 export interface HubComponentDependencies {
   readonly hub: Hub;
@@ -28,6 +34,7 @@ export interface HubComponentDependencies {
   readonly repository: HubRepository;
   readonly router: HubRouter;
   readonly scheduler: OutboxDeliveryScheduler;
+  readonly workerManager: WorkerManager;
   readonly runtimeInfo: HubRuntimeInfo;
 }
 
@@ -41,9 +48,11 @@ export interface Hub {
   readonly repository: HubRepository;
   readonly router: HubRouter;
   readonly scheduler: OutboxDeliveryScheduler;
+  readonly workerManager: WorkerManager;
   readonly runtimeInfo: HubRuntimeInfo;
   registerComponent<T>(name: string, factory: (dependencies: HubComponentDependencies) => T): T;
   getComponent<T>(name: string): T | undefined;
+  shutdown(): Promise<void>;
   close(): void;
 }
 
@@ -52,8 +61,13 @@ export interface CreateHubOptions {
   readonly clock?: Clock;
   readonly timers?: Timers;
   readonly config?: HubConfig;
+  readonly pipeName?: string;
   readonly stopHooks?: HubStopHooks;
   readonly onStopped?: () => void | Promise<void>;
+  readonly workerBridgeEntry?: string;
+  readonly workerCommandResolver?: WorkerCommandResolver;
+  readonly createWorkerPty?: WorkerPtyFactory;
+  readonly logger?: DiagnosticLogger;
 }
 
 export function createHub(options: CreateHubOptions): Hub {
@@ -78,15 +92,23 @@ export function createHub(options: CreateHubOptions): Hub {
     const token = generateLocalToken();
     const runtimeInfo: HubRuntimeInfo = {
       protocolVersion: PROTOCOL_VERSION,
-      pipeName: deterministicHubPipeName(),
+      pipeName: options.pipeName ?? deterministicHubPipeName(),
       token,
       hubInstanceId,
       pid: process.pid,
     };
-    const stopHooks: HubStopHooks = options.stopHooks ?? {
-      hasActiveWork: () => repository.hasActiveIntervals(),
-      shutdownWorkers: () => undefined,
-      closeAttachClients: () => undefined,
+    const providedStopHooks = options.stopHooks;
+    const workerHolder: { current?: WorkerManager } = {};
+    const stopHooks: HubStopHooks = {
+      hasActiveWork: () =>
+        providedStopHooks ? providedStopHooks.hasActiveWork() : repository.hasActiveIntervals(),
+      shutdownWorkers: async () => {
+        await workerHolder.current?.shutdown();
+        if (providedStopHooks) await providedStopHooks.shutdownWorkers();
+      },
+      closeAttachClients: async () => {
+        if (providedStopHooks) await providedStopHooks.closeAttachClients();
+      },
     };
     const router = new HubRouter({
       token,
@@ -94,6 +116,9 @@ export function createHub(options: CreateHubOptions): Hub {
       repository,
       stopHooks,
       ...(options.onStopped !== undefined ? { onStopped: options.onStopped } : {}),
+      onDelegationAccepted: (accepted) => {
+        workerHolder.current?.onDelegationAccepted(accepted);
+      },
     });
     const scheduler = new OutboxDeliveryScheduler({
       repository,
@@ -106,6 +131,25 @@ export function createHub(options: CreateHubOptions): Hub {
         reportRetryMaxMs: config.reportRetryMaxMs,
       },
     });
+    const activeWorkerManager = new WorkerManager({
+      repository,
+      router,
+      scheduler,
+      clock,
+      timers,
+      config,
+      home: paths.home,
+      runtimeInfo,
+      ...(options.workerBridgeEntry !== undefined
+        ? { bridgeEntry: options.workerBridgeEntry }
+        : {}),
+      ...(options.workerCommandResolver !== undefined
+        ? { resolveWorkerCommand: options.workerCommandResolver }
+        : {}),
+      ...(options.createWorkerPty !== undefined ? { createPtyHost: options.createWorkerPty } : {}),
+      ...(options.logger !== undefined ? { logger: options.logger } : {}),
+    });
+    workerHolder.current = activeWorkerManager;
 
     const components = new Map<string, unknown>();
     let closed = false;
@@ -119,6 +163,7 @@ export function createHub(options: CreateHubOptions): Hub {
       repository,
       router,
       scheduler,
+      workerManager: activeWorkerManager,
       runtimeInfo,
       registerComponent: <T>(
         name: string,
@@ -137,12 +182,17 @@ export function createHub(options: CreateHubOptions): Hub {
           repository,
           router,
           scheduler,
+          workerManager: activeWorkerManager,
           runtimeInfo,
         });
         components.set(name, value);
         return value;
       },
       getComponent: <T>(name: string): T | undefined => components.get(name) as T | undefined,
+      shutdown: async () => {
+        if (closed) return;
+        await activeWorkerManager.shutdown();
+      },
       close: () => {
         if (closed) return;
         closed = true;

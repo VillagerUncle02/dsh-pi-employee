@@ -17,7 +17,7 @@ import {
 import type { ZodType } from "zod";
 
 import { IpcChannel } from "./ipc.js";
-import type { HubRepository } from "./repository.js";
+import type { AcceptedDelegation, HubRepository } from "./repository.js";
 import type { TransportConnection } from "./transport.js";
 import type { ClientFrame } from "./ipc.js";
 
@@ -33,6 +33,7 @@ export interface HubRouterOptions {
   readonly repository: HubRepository;
   readonly stopHooks: HubStopHooks;
   readonly onStopped?: () => void | Promise<void>;
+  readonly onDelegationAccepted?: (accepted: AcceptedDelegation) => void;
 }
 
 export interface RouterConnection {
@@ -196,6 +197,7 @@ export class HubRouter {
   private readonly repository: HubRepository;
   private readonly stopHooks: HubStopHooks;
   private readonly onStopped: (() => void | Promise<void>) | undefined;
+  private readonly onDelegationAccepted: ((accepted: AcceptedDelegation) => void) | undefined;
   private readonly routes = new Map<string, Map<ClientKind, RouteEntry>>();
   private readonly connections = new Map<string, RouterConnectionImpl>();
   private readonly closeListeners: Array<(connection: RouterConnection) => void> = [];
@@ -209,6 +211,7 @@ export class HubRouter {
     this.repository = options.repository;
     this.stopHooks = options.stopHooks;
     this.onStopped = options.onStopped;
+    this.onDelegationAccepted = options.onDelegationAccepted;
     this.registerBuiltInRoutes();
   }
 
@@ -318,6 +321,17 @@ export class HubRouter {
         });
         if (!result.ok) {
           return delegateFailure(frame.requestId, frame.messageId, result);
+        }
+        if (result.value.created && this.onDelegationAccepted) {
+          const accepted = result.value;
+          const hook = this.onDelegationAccepted;
+          setImmediate(() => {
+            try {
+              hook(accepted);
+            } catch {
+              // Worker startup is asynchronous and must not break the accepted response.
+            }
+          });
         }
         return {
           type: "delegate.result",

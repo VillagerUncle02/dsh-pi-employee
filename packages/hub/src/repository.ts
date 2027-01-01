@@ -120,6 +120,14 @@ export interface OutcomeInput {
   readonly diagnostic?: ReportDiagnostic;
 }
 
+export interface WorkerFailureInput {
+  readonly threadId: string;
+  readonly workerInstanceId: string;
+  readonly diagnostic: ReportDiagnostic;
+  readonly capturedText?: string;
+  readonly captureTruncated?: boolean;
+}
+
 export interface HumanAttentionInput {
   readonly workerInstanceId: string;
   readonly threadId: string;
@@ -722,6 +730,81 @@ export class HubRepository {
             truncated ? 1 : 0,
             diagnostic?.code ?? null,
             diagnostic?.summary ?? null,
+            now,
+          );
+        this.db.exec("COMMIT");
+      } catch (error) {
+        this.db.exec("ROLLBACK");
+        throw error;
+      }
+    } catch {
+      return fail("INTERNAL");
+    }
+    const report = this.getReport(reportId);
+    if (!report) return fail("INTERNAL");
+    return ok(report);
+  }
+
+  recordWorkerFailure(input: WorkerFailureInput): Result<ReportRow | undefined> {
+    if (!isDiagnosticAllowedForStatus("failed", input.diagnostic)) {
+      return fail("PROTOCOL_ERROR", { issue: "invalid_diagnostic" });
+    }
+    const interval = this.getIntervalByThread(input.threadId);
+    if (!interval) return ok(undefined);
+    if (this.getReportByInterval(interval.interval_id)) return ok(undefined);
+    if (isTerminalState(interval.state)) return ok(undefined);
+    if (
+      interval.worker_instance_id !== null &&
+      interval.worker_instance_id !== input.workerInstanceId
+    ) {
+      return ok(undefined);
+    }
+    const message = this.getMessage(interval.message_id);
+    if (!message) return fail("THREAD_NOT_FOUND");
+    const rawCapture = input.capturedText ?? "";
+    const storedText = truncateUtf8Scalar(rawCapture, REPORT_CAPTURE_MAX_BYTES);
+    const body = storedText.text;
+    const truncated =
+      (input.captureTruncated ?? false) ||
+      storedText.truncated ||
+      utf8ByteLength(body) > REPORT_DELIVERY_MAX_BYTES;
+    const now = this.clock.now();
+    const reportId = this.newId();
+    const deliveryMessageId = this.newId();
+    const diagnostic = input.diagnostic;
+    try {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const updated = this.db
+          .prepare(
+            "UPDATE interval_runs SET state = 'failed', terminal_at = ?, attention_kind = NULL, worker_instance_id = COALESCE(worker_instance_id, ?) WHERE interval_id = ? AND state IN ('queued','running','waiting_human')",
+          )
+          .run(now, input.workerInstanceId, interval.interval_id);
+        if (Number(updated.changes) !== 1) {
+          this.db.exec("ROLLBACK");
+          return ok(undefined);
+        }
+        this.db
+          .prepare(
+            "UPDATE messages SET dispatch_state = 'closed', updated_at = ? WHERE message_id = ?",
+          )
+          .run(now, message.message_id);
+        this.db
+          .prepare(
+            `INSERT INTO reports (report_id, interval_id, thread_id, source_message_id, delivery_message_id, correlation_id, status, body, truncated, diagnostic_code, diagnostic_summary, created_at, delivered_at)
+             VALUES (?, ?, ?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?, NULL)`,
+          )
+          .run(
+            reportId,
+            interval.interval_id,
+            interval.thread_id,
+            message.message_id,
+            deliveryMessageId,
+            interval.correlation_id,
+            body,
+            truncated ? 1 : 0,
+            diagnostic.code,
+            diagnostic.summary,
             now,
           );
         this.db.exec("COMMIT");
