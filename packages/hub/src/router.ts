@@ -32,6 +32,7 @@ export interface HubRouterOptions {
   readonly hubInstanceId: string;
   readonly repository: HubRepository;
   readonly stopHooks: HubStopHooks;
+  readonly onStopped?: () => void | Promise<void>;
 }
 
 export interface RouterConnection {
@@ -194,6 +195,7 @@ export class HubRouter {
   private readonly token: string;
   private readonly repository: HubRepository;
   private readonly stopHooks: HubStopHooks;
+  private readonly onStopped: (() => void | Promise<void>) | undefined;
   private readonly routes = new Map<string, Map<ClientKind, RouteEntry>>();
   private readonly connections = new Map<string, RouterConnectionImpl>();
   private readonly closeListeners: Array<(connection: RouterConnection) => void> = [];
@@ -206,6 +208,7 @@ export class HubRouter {
     this.hubInstanceId = options.hubInstanceId;
     this.repository = options.repository;
     this.stopHooks = options.stopHooks;
+    this.onStopped = options.onStopped;
     this.registerBuiltInRoutes();
   }
 
@@ -373,6 +376,14 @@ export class HubRouter {
       return failureFromUnknown(rejected.reason);
     }
     this.stopState = "stopped";
+    if (this.onStopped) {
+      const callback = this.onStopped;
+      setImmediate(() => {
+        void Promise.resolve()
+          .then(() => callback())
+          .catch(() => undefined);
+      });
+    }
     return null;
   }
 

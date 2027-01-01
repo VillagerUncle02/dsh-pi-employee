@@ -10,3 +10,5 @@ export * from "./transport.js";
 export * from "./pipe-server.js";
 export * from "./ipc.js";
 export * from "./router.js";
+export * from "./client.js";
+export * from "./service.js";
