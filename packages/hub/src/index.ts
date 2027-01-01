@@ -9,3 +9,4 @@ export * from "./runtime-file.js";
 export * from "./transport.js";
 export * from "./pipe-server.js";
 export * from "./ipc.js";
+export * from "./router.js";
