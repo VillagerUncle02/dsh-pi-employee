@@ -6,8 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  REPORT_CAPTURE_MAX_BYTES,
   encodeFrame,
   parseFrameText,
+  truncateUtf8Scalar,
+  utf8ByteLength,
   workerRegisterFrameSchema,
   type ProtocolFrame,
   type WorkerRegisterFrame,
@@ -106,6 +109,10 @@ export default async function providerExtension(pi) {
     }
     if (mode === "aborted") {
       return ai.fauxAssistantMessage("partial aborted output", { stopReason: "aborted" });
+    }
+    if (mode === "huge") {
+      const unit = "Huge 中文😀 \"quote\" \\ slash\nline\ttab ";
+      return ai.fauxAssistantMessage("HUGE_START_5F3A" + unit.repeat(2500) + "HUGE_END_5F3A");
     }
     if (mode === "ui") {
       if (requests === 1) {
@@ -429,6 +436,9 @@ async function runRealPiTask(
   expect(frames.indexOf(accepted)).toBeLessThan(frames.indexOf(outcome));
   return { harness, task, frames, outcome };
 }
+
+const HUGE_UNIT = 'Huge 中文😀 "quote" \\ slash\nline\ttab ';
+const HUGE_TEXT = `HUGE_START_5F3A${HUGE_UNIT.repeat(2500)}HUGE_END_5F3A`;
 
 describe("bridge real PI state machine", () => {
   testIfRealPi(
@@ -754,5 +764,29 @@ describe("bridge real PI state machine", () => {
       await harness.close();
     },
     30000,
+  );
+
+  testIfRealPi(
+    "bounds real PI final text capture to 64 KiB on a Unicode scalar boundary and sets captureTruncated",
+    async () => {
+      expect(utf8ByteLength(HUGE_TEXT)).toBeGreaterThan(REPORT_CAPTURE_MAX_BYTES);
+      const { harness, outcome } = await runRealPiTask("huge", "REAL_PI_HUGE_TEXT");
+      expect(outcome).toMatchObject({
+        status: "completed",
+        captureTruncated: true,
+      });
+      expect("diagnostic" in outcome).toBe(false);
+      if (outcome.type !== "worker.outcome") throw new Error("expected worker.outcome");
+      const captured = outcome.capturedText ?? "";
+      const expected = truncateUtf8Scalar(HUGE_TEXT, REPORT_CAPTURE_MAX_BYTES);
+      expect(expected.truncated).toBe(true);
+      expect(utf8ByteLength(captured)).toBeLessThanOrEqual(REPORT_CAPTURE_MAX_BYTES);
+      expect(captured).toBe(expected.text);
+      expect(HUGE_TEXT.startsWith(captured)).toBe(true);
+      expect(captured.includes("\uFFFD")).toBe(false);
+      expect(captured.includes("HUGE_END_5F3A")).toBe(false);
+      await harness.close();
+    },
+    40000,
   );
 });
