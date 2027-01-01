@@ -12,3 +12,4 @@ export * from "./ipc.js";
 export * from "./router.js";
 export * from "./client.js";
 export * from "./service.js";
+export * from "./scheduler.js";
