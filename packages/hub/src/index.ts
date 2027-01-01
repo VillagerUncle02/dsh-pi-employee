@@ -17,3 +17,4 @@ export * from "./config.js";
 export * from "./create-hub.js";
 export * from "./trust.js";
 export * from "./pty-host.js";
+export * from "./terminal-mirror.js";
