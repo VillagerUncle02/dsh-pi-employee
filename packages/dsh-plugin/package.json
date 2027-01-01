@@ -1,0 +1,19 @@
+{
+  "name": "dsh-pi-employee",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@dsh-pi-employee/contracts": "workspace:*",
+    "@dsh-pi-employee/diagnostics": "workspace:*",
+    "zod": "4.6.7"
+  }
+}

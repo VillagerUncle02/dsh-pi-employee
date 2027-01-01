@@ -1,0 +1,22 @@
+{
+  "name": "@dsh-pi-employee/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "dsh-pi": "./dist/index.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@dsh-pi-employee/contracts": "workspace:*",
+    "@dsh-pi-employee/diagnostics": "workspace:*",
+    "@dsh-pi-employee/hub": "workspace:*"
+  }
+}

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+lib/
+artifacts/
+coverage/
+*.tsbuildinfo
+.DS_Store
