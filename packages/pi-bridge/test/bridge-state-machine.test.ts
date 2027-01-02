@@ -762,6 +762,39 @@ describe("bridge outcome classification", () => {
     expect("capturedText" in noText).toBe(false);
   });
 
+  it("retains the last non-empty assistant text when a later assistant message is empty", async () => {
+    const settleWithTrailingEmpty = async (
+      trailingStop: string,
+    ): Promise<Extract<ProtocolFrame, { type: "worker.outcome" }>> => {
+      const harness = await createHarness();
+      clearFrames(harness.connection);
+      const task = startInjection(harness);
+      confirmInjection(harness, task);
+      emitAssistantMessage(harness, "toolUse", "earlier visible assistant text");
+      emitAssistantMessage(harness, trailingStop, "");
+      emitSettled(harness, false);
+      const outcomes = framesOfType(harness.connection, "worker.outcome");
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]?.intervalId).toBe(task.intervalId);
+      harness.bridge.dispose();
+      return outcomes[0]!;
+    };
+
+    expect(await settleWithTrailingEmpty("stop")).toMatchObject({
+      status: "completed",
+      capturedText: "earlier visible assistant text",
+      captureTruncated: false,
+    });
+    expect("diagnostic" in (await settleWithTrailingEmpty("stop"))).toBe(false);
+    const trailingLength = await settleWithTrailingEmpty("length");
+    expect(trailingLength).toMatchObject({
+      status: "incomplete",
+      capturedText: "earlier visible assistant text",
+      captureTruncated: false,
+      diagnostic: { code: "PI_INCOMPLETE_STOP" },
+    });
+  });
+
   it("updates the last assistant from turn_end and keeps human input during an active DSH interval in that interval", async () => {
     const harness = await createHarness();
     clearFrames(harness.connection);

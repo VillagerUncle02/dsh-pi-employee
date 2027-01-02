@@ -1,6 +1,7 @@
 # DSH Plugin Usage (`dsh-pi-employee`)
 
-The `dsh-pi-employee` package is a DSH 0.4.1-alpha.1 plugin. It registers the
+The `dsh-pi-employee` package targets DSH Desktop `0.4.1-alpha.2` (declared by
+`engines.dsh` and the `@deepseek-ai/dsh-tools` peer dependency). It registers the
 `pi_delegate` tool and delivers terminal PI worker reports back into the
 original DSH session through the public `Agent`/`sessionQuery`/`sessions`
 services. It never imports a private DSH runtime module and never reads a real

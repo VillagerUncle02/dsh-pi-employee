@@ -360,9 +360,16 @@ export function createBridge(options: CreateBridgeOptions): Bridge {
     readonly text?: string;
   }): void => {
     if (!activeDsh || message.role !== "assistant") return;
+    // Classification follows the latest assistant message, but captured output
+    // is the last non-empty assistant text in the interval. Tool turns and human
+    // follow-ups can emit a later assistant message with empty text.
+    const previous = activeDsh.lastAssistant;
+    const messageText = typeof message.text === "string" ? message.text : "";
+    const hasNonEmptyText = messageText.trim().length > 0;
+    const stopReason = message.stopReason ?? previous?.stopReason;
     activeDsh.lastAssistant = {
-      ...(message.stopReason !== undefined ? { stopReason: message.stopReason } : {}),
-      text: typeof message.text === "string" ? message.text : "",
+      ...(stopReason !== undefined ? { stopReason } : {}),
+      text: hasNonEmptyText ? messageText : (previous?.text ?? ""),
     };
   };
 

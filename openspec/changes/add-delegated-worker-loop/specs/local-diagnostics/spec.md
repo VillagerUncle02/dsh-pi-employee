@@ -7,11 +7,11 @@
 ## ADDED Requirements
 
 ### Requirement: Each process instance writes its own structured JSONL diagnostic log
-Hub、DSH 插件宿主、PI bridge extension 与需要记录诊断的 CLI SHALL 各自以独立 JSONL 文件写出本地诊断事件，每个文件只有一个写入进程，MUST NOT 由多个进程共享追加同一文件。每条事件 MUST 含时间、级别、稳定 `event` 码、组件与进程实例信息，并在适用时含 `threadId`、`messageId`、`taskId` 等领域标识；自由文本不得作为唯一事件标识。
+Hub、DSH 插件宿主、PI bridge extension 与需要记录诊断的 CLI SHALL 各自以独立 JSONL 文件写出本地诊断事件，每个文件只有一个写入进程，MUST NOT 由多个进程共享追加同一文件。每条事件 MUST 含时间、级别、稳定 `event` 码、组件与进程实例信息，并在适用时含 `threadId`、`messageId`、`intervalId`、`reportId` 等领域标识；自由文本不得作为唯一事件标识。
 
 #### Scenario: Several long-lived processes produce independently parseable logs
-- **WHEN** 一个 DSH 插件、一个 hub 与两个 PI worker 同时处理同一派工
-- **THEN** 每个进程实例写自己的 JSONL 文件，每行可独立解析为带 `event`、组件、进程实例与时间的结构化事件，没有跨进程追加或截断其他进程的行
+- **WHEN** 同一个 DSH 插件与 hub 同时服务两次派工创建的两个不同 hub-managed thread，各自有一个 PI worker 运行并写诊断
+- **THEN** 每个进程实例写自己的 JSONL 文件，每行可独立解析为带 `event`、组件、进程实例与时间的结构化事件，没有跨进程追加或截断其他进程的行；日志可按各自 correlation／thread 标识区分两次派工
 
 #### Scenario: Event codes are stable keys for assertions and diagnosis
 - **WHEN** 一次派工从接受进入报告交付阶段
@@ -22,7 +22,7 @@ Hub、DSH 插件宿主、PI bridge extension 与需要记录诊断的 CLI SHALL 
 
 #### Scenario: One delegation is traceable across DSH, hub, bridge, and report
 - **WHEN** 一次 `pi_delegate` 调用经过 DSH 插件、hub、PI bridge 并最终触发报告投递
-- **THEN** 这条路径上的关联诊断事件共享同一个 `correlationId`，并同时保留各自适用的 thread、message、task 或 report 标识，离线日志可被串联还原
+- **THEN** 这条路径上的关联诊断事件共享同一个 `correlationId`，并同时保留各自适用的 `threadId`、`messageId`、`intervalId` 或 `reportId` 标识，离线日志可被串联还原
 
 ### Requirement: Diagnostic payloads are allowlisted, bounded, and never copies of sensitive content
 诊断调用点 SHALL 只传有界事件字段与安全摘要，采用白名单式构造。日志 MUST NOT 包含完整 prompt、任务正文、模型输出、Shared thread log 正文、工具原始参数或输出、文件内容、原始 PTY 字节、环境变量对象、配置对象或 PI 凭据；常见凭据键的 redaction MUST 作为第二层防线。意外异常 stack 只可进入受本地权限保护的诊断文件，不能由边界返回给 DSH 或模型。

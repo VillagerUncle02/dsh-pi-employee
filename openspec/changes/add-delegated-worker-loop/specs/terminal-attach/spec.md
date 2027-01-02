@@ -7,7 +7,7 @@
 ## ADDED Requirements
 
 ### Requirement: Attach presents the current native TUI screen
-`dsh-pi attach <thread_id>` SHALL 连接到该 thread 当前活着的 hub-managed worker 的 PTY，并在终端中渲染真实原生 PI TUI 的当前屏幕与后续实时输出。晚到或重连的客户端 MUST 从当前有效屏幕状态开始显示，不得只显示事件摘要、从空白等待下一次重绘或把无界历史输出当屏幕回放。
+`dsh-pi attach <thread_id>` SHALL 连接到该 thread 当前活着的 hub-managed worker 的 PTY，并在终端中渲染真实原生 PI TUI 的当前屏幕与后续实时输出。晚到或重连的客户端 MUST 从当前有效屏幕状态开始显示，不得只显示事件摘要、从空白等待下一次重绘或把无界历史输出当屏幕回放。Hub SHALL 为每个 attach 客户端使用有界的待发送队列并遵守 socket 背压；持续不消费输出的慢客户端 MAY 被断开并收到有界诊断，重连后取得新快照，但 MUST NOT 阻塞 PTY 消费、虚拟屏幕更新或其他客户端。
 
 #### Scenario: Late attach reconstructs the current screen
 - **WHEN** worker 已在后台运行并产生原生 TUI 输出，此时第一个 attach 客户端连接
@@ -16,6 +16,10 @@
 #### Scenario: Reconnect restores after transient client disconnect
 - **WHEN** 已显示 TUI 的客户端断开后重新 attach，而 worker 仍在运行
 - **THEN** 新连接重新得到当前完整屏幕，原有可见状态与未提交编辑器文本不丢失，不需重启 worker
+
+#### Scenario: Slow observer cannot exhaust hub memory or block others
+- **WHEN** worker 持续产生大量输出，一个 Observer 停止读取 socket，而另一个客户端继续正常消费
+- **THEN** 该 Observer 的待发送数据达到明确上限后被 hub 断开并记录有界诊断，另一个客户端仍收到有序实时输出，worker 与虚拟屏幕继续工作；慢客户端可重连取得新快照
 
 ### Requirement: At most one Controller may send raw keyboard input and resize
 对同一 PTY-hosted worker，任意时刻 SHALL 至多有一个 Controller 被允许发送原始键盘输入并决定 PTY 的行列尺寸。第一个取得控制权的客户端成为 Controller；已有 Controller 时新客户端默认只读。DSH 经 bridge extension 注入的结构化消息不属于原始键盘输入，不受 Controller 限制。
@@ -27,6 +31,10 @@
 #### Scenario: Controller input reaches PI and structured DSH input still works
 - **WHEN** Controller 在真实 TUI 中输入字符并提交，而 DSH 又经 extension 注入一条独立结构化消息
 - **THEN** 原生 PI 收到人的真实键盘输入，结构化消息也经官方输入管线进入同一个 PI 会话；两者不因输入归属互相丢弃或伪造
+
+#### Scenario: Controller resize is observed in order by other clients
+- **WHEN** Controller 请求一个新的有效 rows／cols，hub 已调整 PTY 与虚拟屏幕尺寸
+- **THEN** 所有已附着客户端按序收到携带新 rows／cols 与 mirror `seq` 的 `terminal.resized` 控制事件；之后的输出和新快照按新尺寸解释，旧尺寸快照不被当作新尺寸状态
 
 ### Requirement: Observer clients are read-only
 除当前 Controller 外的 Observer MUST NOT 修改 PI 输入、终端尺寸或 worker 生命周期；hub MUST 拒绝 Observer 的原始输入与 resize 请求，且不得把被拒内容写入 PTY 或改变屏幕。

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import {
+  ATTACH_QUEUE_LIMIT_BYTES,
   PTY_CHUNK_MAX_BYTES,
   attachOpenedFrameSchema,
   attachRoleChangedFrameSchema,
@@ -67,6 +68,101 @@ export function parseAttachArgs(args: readonly string[]): AttachArgs | { readonl
     return { error: "attach requires a thread_id" };
   }
   return { threadId, takeover, help };
+}
+
+// XTWINOPS 8 asks an xterm-compatible outer terminal to apply the remote PTY
+// geometry. It is terminal output only (never a log or hub input frame), and the
+// real PTY redraw at that geometry supplies the new screen contents.
+export function terminalGeometrySequence(rows: number, cols: number): string {
+  return `\x1b[8;${rows};${cols}t`;
+}
+
+export interface TerminalGeometry {
+  readonly rows: number;
+  readonly cols: number;
+}
+
+export type TerminalOutputWrite = "written" | "buffered" | "overflow";
+
+// Windows Terminal can briefly report the requested geometry on a hidden tab
+// and then restore its old size. Only paint held bytes once stdout has reported
+// the matching geometry across a poll interval rather than reacting to that
+// transient resize notification.
+export const OUTPUT_GEOMETRY_SETTLE_MS = 50;
+
+// A hidden Windows Terminal tab keeps its old grid dimensions when the remote
+// PTY is resized by another Controller. Painting the wide redraw into that
+// stale grid leaves the tab visibly corrupted when it is revealed. Hold raw
+// terminal bytes until the local terminal reports the remote geometry, then
+// replay them in order into the now correctly sized terminal. The same bound
+// as the hub attach queue keeps an indefinitely hidden Observer bounded.
+export class AttachOutputGate {
+  private target: TerminalGeometry;
+  private readonly pending: Buffer[] = [];
+  private queuedBytes = 0;
+
+  constructor(
+    rows: number,
+    cols: number,
+    private readonly capacityBytes: number = ATTACH_QUEUE_LIMIT_BYTES,
+  ) {
+    this.target = { rows, cols };
+  }
+
+  setTarget(rows: number, cols: number): void {
+    if (rows === this.target.rows && cols === this.target.cols) return;
+    this.target = { rows, cols };
+    // Output held for an older geometry must never be painted into a newer grid.
+    // Subsequent hub frames are ordered after this resize and will be held anew.
+    this.pending.length = 0;
+    this.queuedBytes = 0;
+  }
+
+  get bufferedBytes(): number {
+    return this.queuedBytes;
+  }
+
+  matches(local: TerminalGeometry): boolean {
+    return local.rows === this.target.rows && local.cols === this.target.cols;
+  }
+
+  private localReady(local: TerminalGeometry | undefined, stable: boolean): boolean {
+    // Non-TTY output has no local geometry to reconcile; behave as pass-through.
+    return local === undefined || (stable && this.matches(local));
+  }
+
+  // Returns the number of bytes written. A zero return means output is still
+  // held because the local terminal has not adopted the target geometry yet.
+  drain(
+    local: TerminalGeometry | undefined,
+    sink: (data: Uint8Array) => void,
+    stable = true,
+  ): number {
+    if (this.queuedBytes === 0 || !this.localReady(local, stable)) return 0;
+    const chunks = this.pending.splice(0);
+    const bytes = this.queuedBytes;
+    this.queuedBytes = 0;
+    for (const chunk of chunks) sink(chunk);
+    return bytes;
+  }
+
+  write(
+    data: string | Uint8Array,
+    local: TerminalGeometry | undefined,
+    sink: (data: Uint8Array) => void,
+    stable = true,
+  ): TerminalOutputWrite {
+    const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data);
+    if (bytes.length === 0) return "written";
+    if (this.queuedBytes === 0 && this.localReady(local, stable)) {
+      sink(bytes);
+      return "written";
+    }
+    if (this.queuedBytes + bytes.length > this.capacityBytes) return "overflow";
+    this.pending.push(bytes);
+    this.queuedBytes += bytes.length;
+    return "buffered";
+  }
 }
 
 export function isDetachKeystroke(raw: string | Uint8Array): boolean {
@@ -192,6 +288,11 @@ export async function runAttach(
   let clientId = "";
   let opened = false;
   let lastSentSize = "";
+  let lastLocalGeometryKey = "";
+  let lastLocalGeometryChange = Number.NEGATIVE_INFINITY;
+  // Assigned when attach.opened arrives, before the first snapshot or output frame.
+  // eslint-disable-next-line prefer-const
+  let outputGate: AttachOutputGate | undefined;
   let pendingInput: Buffer = Buffer.alloc(0);
   let resolveDone!: (code: number) => void;
   const done = new Promise<number>((resolve) => {
@@ -357,6 +458,59 @@ export async function runAttach(
     return { cols, rows };
   };
 
+  const noteLocalGeometry = (): void => {
+    const local = currentSize();
+    if (!local) return;
+    const key = `${local.cols}x${local.rows}`;
+    if (key === lastLocalGeometryKey) return;
+    if (lastLocalGeometryKey.length > 0) lastLocalGeometryChange = Date.now();
+    lastLocalGeometryKey = key;
+  };
+
+  const localOutputStable = (): boolean =>
+    Date.now() - lastLocalGeometryChange >= OUTPUT_GEOMETRY_SETTLE_MS;
+
+  const flushTerminalOutput = (): void => {
+    if (finished || !outputGate) return;
+    const bytes = outputGate.drain(currentSize(), safeStdoutWrite, localOutputStable());
+    if (bytes > 0) {
+      logger?.info("attach.output_flushed", {
+        threadId: parsed.threadId,
+        ...(clientId.length > 0 ? { clientId } : {}),
+        bytes,
+        ok: true,
+      });
+    }
+  };
+
+  const writeTerminalOutput = (data: string | Uint8Array): void => {
+    if (finished || !outputGate) return;
+    flushTerminalOutput();
+    if (finished) return;
+    const result = outputGate.write(data, currentSize(), safeStdoutWrite, localOutputStable());
+    if (result === "buffered") {
+      logger?.info("attach.output_buffered", {
+        threadId: parsed.threadId,
+        ...(clientId.length > 0 ? { clientId } : {}),
+        bytes: outputGate.bufferedBytes,
+        rows: process.stdout.rows,
+        cols: process.stdout.columns,
+        state: localOutputStable() ? "stable" : "settling",
+        ok: true,
+      });
+    }
+    if (result === "overflow") {
+      logger?.warn("attach.output_overflow", {
+        threadId: parsed.threadId,
+        ...(clientId.length > 0 ? { clientId } : {}),
+        bytes: outputGate.bufferedBytes,
+        maxBytes: ATTACH_QUEUE_LIMIT_BYTES,
+        ok: false,
+      });
+      finish(1, "dsh-pi: attach output failed: local terminal did not adopt the remote size.");
+    }
+  };
+
   const maybeResize = (force = false): void => {
     if (finished || !opened || role !== "controller") return;
     const size = currentSize();
@@ -389,18 +543,20 @@ export async function runAttach(
     const snapshotParsed = terminalSnapshotFrameSchema.safeParse(frame);
     if (snapshotParsed.success && snapshotParsed.data.threadId === parsed.threadId) {
       const snapshot: TerminalSnapshotFrame = snapshotParsed.data;
-      safeStdoutWrite(snapshot.snapshot);
+      writeTerminalOutput(snapshot.snapshot);
       return;
     }
     const outputParsed = terminalOutputFrameSchema.safeParse(frame);
     if (outputParsed.success && outputParsed.data.threadId === parsed.threadId) {
       const output: TerminalOutputFrame = outputParsed.data;
-      safeStdoutWrite(Buffer.from(output.data, "base64"));
+      writeTerminalOutput(Buffer.from(output.data, "base64"));
       return;
     }
     const resizedParsed = terminalResizedFrameSchema.safeParse(frame);
     if (resizedParsed.success && resizedParsed.data.threadId === parsed.threadId) {
       const resized: TerminalResizedFrame = resizedParsed.data;
+      outputGate?.setTarget(resized.rows, resized.cols);
+      safeStdoutWrite(terminalGeometrySequence(resized.rows, resized.cols));
       logger?.info("attach.resized", {
         threadId: parsed.threadId,
         ...(clientId.length > 0 ? { clientId } : {}),
@@ -409,6 +565,7 @@ export async function runAttach(
         seq: resized.seq,
         ok: true,
       });
+      flushTerminalOutput();
       return;
     }
     const roleParsed = attachRoleChangedFrameSchema.safeParse(frame);
@@ -522,15 +679,27 @@ export async function runAttach(
   }
   stdoutErrorHandler = () => finish(1, "dsh-pi: attach output failed.");
   process.stdout.on("error", stdoutErrorHandler);
-  resizeHandler = () => maybeResize();
+  resizeHandler = () => {
+    noteLocalGeometry();
+    maybeResize();
+    flushTerminalOutput();
+  };
   process.stdout.on("resize", resizeHandler);
-  sigwinchHandler = () => maybeResize();
+  sigwinchHandler = () => {
+    noteLocalGeometry();
+    maybeResize();
+    flushTerminalOutput();
+  };
   try {
     process.on("SIGWINCH", sigwinchHandler);
   } catch {
     // Not available on all platforms.
   }
-  pollTimer = setInterval(() => maybeResize(), 100);
+  pollTimer = setInterval(() => {
+    noteLocalGeometry();
+    maybeResize();
+    flushTerminalOutput();
+  }, 100);
   pollTimer.unref?.();
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     const handler = (): void => {
@@ -580,6 +749,7 @@ export async function runAttach(
   clientId = openedFrame.clientId;
   opened = true;
   role = openedFrame.role;
+  outputGate = new AttachOutputGate(openedFrame.rows, openedFrame.cols);
   logger?.info("attach.opened", {
     threadId: parsed.threadId,
     clientId,
@@ -588,7 +758,13 @@ export async function runAttach(
     cols: openedFrame.cols,
     ok: true,
   });
-  if (role === "controller") maybeResize();
+  if (role === "controller") {
+    maybeResize();
+  } else {
+    // An Observer joins a screen already sized by the worker/Controller. Ask the
+    // local emulator to adopt that geometry before subsequent output arrives.
+    safeStdoutWrite(terminalGeometrySequence(openedFrame.rows, openedFrame.cols));
+  }
 
   return await done;
 }

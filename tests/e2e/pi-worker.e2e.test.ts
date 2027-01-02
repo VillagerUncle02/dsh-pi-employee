@@ -44,6 +44,7 @@ const piInstallRoot = path.join(
 const piCli = path.join(piInstallRoot, "pi-coding-agent", "dist", "bundle", "cli.js");
 const piAi = path.join(piInstallRoot, "pi-ai", "dist", "index.js");
 const bridgeEntry = path.join(projectRoot, "packages", "pi-bridge", "dist", "index.js");
+const cliEntry = path.join(projectRoot, "packages", "cli", "dist", "index.js");
 
 const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -135,7 +136,7 @@ export default async function providerExtension(pi) {
     if (mode === "abort") {
       return ai.fauxAssistantMessage("ABORT_PARTIAL_TEXT_MARKER: " + "z".repeat(120));
     }
-    return ai.fauxAssistantMessage("E2E_PI_WORKER_REPLY");
+    return ai.fauxAssistantMessage(process.env.DSH_PI_TEST_REPLY || "E2E_PI_WORKER_REPLY");
   };
   faux.setResponses(Array.from({ length: 20 }, () => response));
   pi.registerProvider(faux.provider);
@@ -171,6 +172,8 @@ interface HarnessOptions {
   readonly extensionMode?: "delay-settle" | "delay-input";
   readonly delayMs?: number;
   readonly terminateDelayMs?: number;
+  readonly reply?: string;
+  readonly tokensPerSecond?: number;
 }
 
 interface E2EHarness {
@@ -193,6 +196,8 @@ function baseWorkerEnv(
   providerLog: string,
   mode: string,
   secret: string,
+  reply?: string,
+  tokensPerSecond?: number,
 ): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -209,6 +214,10 @@ function baseWorkerEnv(
     DSH_PI_TEST_PROVIDER_LOG: providerLog,
     DSH_PI_TEST_RESPONSE_MODE: mode,
     DSH_PI_TEST_SECRET: secret,
+    ...(reply !== undefined ? { DSH_PI_TEST_REPLY: reply } : {}),
+    ...(tokensPerSecond !== undefined
+      ? { DSH_PI_TEST_TOKENS_PER_SECOND: String(tokensPerSecond) }
+      : {}),
     ...(mode === "abort" ? { DSH_PI_TEST_TOKENS_PER_SECOND: "1" } : {}),
     TERM: "xterm-256color",
     COLORTERM: "truecolor",
@@ -288,7 +297,14 @@ async function createE2EHarness(options: HarnessOptions): Promise<E2EHarness> {
     expect(request.bridgeEntry).toBe(bridgeEntry);
     const mode = options.startupFailure ? "normal" : (modes.shift() ?? "normal");
     if (options.startupFailure) {
-      const env = baseWorkerEnv(agentDir, providerLog, mode, secret);
+      const env = baseWorkerEnv(
+        agentDir,
+        providerLog,
+        mode,
+        secret,
+        options.reply,
+        options.tokensPerSecond,
+      );
       envUsed.push(env);
       return {
         file: process.execPath,
@@ -317,7 +333,14 @@ async function createE2EHarness(options: HarnessOptions): Promise<E2EHarness> {
       "--model",
       "bridge-test-faux-1",
     ];
-    const env = baseWorkerEnv(agentDir, providerLog, mode, secret);
+    const env = baseWorkerEnv(
+      agentDir,
+      providerLog,
+      mode,
+      secret,
+      options.reply,
+      options.tokensPerSecond,
+    );
     if (options.extensionMode !== undefined) {
       env.DSH_PI_TEST_EXTENSION_MODE = options.extensionMode;
       env.DSH_PI_TEST_DELAY_MS = String(options.delayMs ?? 1000);
@@ -489,6 +512,102 @@ async function sendDelegation(
   });
   if (!result.ok) throw new Error("delegate result unexpectedly failed");
   return { requestId, messageId, correlationId, threadId: result.threadId };
+}
+
+interface RealAttach {
+  readonly host: HubPtyHost;
+  output(): string;
+  write(data: string | Uint8Array): void;
+  waitForOutput(text: string, timeoutMs?: number): Promise<void>;
+}
+
+function spawnRealAttach(
+  harness: E2EHarness,
+  threadId: string,
+  cols = 100,
+  rows = 32,
+  extraArgs: readonly string[] = [],
+): RealAttach {
+  let output = "";
+  const host = new HubPtyHost({
+    file: process.execPath,
+    args: [cliEntry, "attach", threadId, ...extraArgs],
+    cwd: harness.workspace,
+    env: { ...cleanBaseEnv(), DSH_PI_EMPLOYEE_HOME: harness.home },
+    cols,
+    rows,
+  });
+  cleanups.push(() => {
+    if (!host.hasExited) void host.terminate().catch(() => undefined);
+  });
+  host.onOutput((chunk) => {
+    output += chunk.data.toString("utf8");
+  });
+  return {
+    host,
+    output: () => output,
+    write: (data) => host.write(data),
+    waitForOutput: async (text, timeoutMs = 15000) => {
+      await waitFor(
+        () => (output.includes(text) ? true : undefined),
+        timeoutMs,
+        `attach output ${text}`,
+      );
+    },
+  };
+}
+
+function cleanBaseEnv(): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value !== "string") continue;
+    if (/(API_KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i.test(key)) continue;
+    if (key.startsWith("DSH_PI_")) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
+async function connectCli(harness: E2EHarness): Promise<HubIpcClient> {
+  const client = await HubIpcClient.connect({
+    pipeName: harness.service.runtimeInfo.pipeName,
+    token: harness.service.runtimeInfo.token,
+    clientKind: "cli",
+    clientInstanceId: randomUUID(),
+  });
+  cleanups.push(() => client.close());
+  return client;
+}
+
+function readProviderEntries(filePath: string): Array<{ request: number; userText: string }> {
+  if (!fs.existsSync(filePath)) return [];
+  return fs
+    .readFileSync(filePath, "utf8")
+    .trim()
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as { request: number; userText: string });
+}
+
+function acknowledgeReport(client: HubIpcClient, delivery: ReportDeliverFrame): void {
+  client.sendFrame({
+    type: "report.ack",
+    attemptId: delivery.attemptId,
+    reportId: delivery.reportId,
+    deliveryMessageId: delivery.deliveryMessageId,
+  });
+}
+
+function findLocalFileContaining(
+  root: string,
+  extension: string,
+  marker: string,
+): string | undefined {
+  for (const file of collectFiles(root, extension)) {
+    const text = fs.readFileSync(file, "utf8");
+    if (text.includes(marker)) return file;
+  }
+  return undefined;
 }
 
 describe("pi-worker real PI + hub E2E", () => {
@@ -1077,4 +1196,333 @@ describe("pi-worker real PI + hub E2E", () => {
     expect(logText).toContain("worker.retired");
     client.close();
   }, 60000);
+  it("[stop-real] protects a running real PI task with HUB_BUSY, then explicit stop reaps the owned worker with no attach", async () => {
+    const slowReply = `PI_SLOW_STOP_${randomUUID()}_${"x".repeat(220)}`;
+    const harness = await createE2EHarness({
+      includeBridge: true,
+      reply: slowReply,
+      tokensPerSecond: 8,
+      withLogger: true,
+    });
+    const client = await connectDsh(harness);
+    const dshSessionId = `dsh-session-${randomUUID()}`;
+    await announceSession(client, dshSessionId);
+    const reportPromise = nextReportDelivery(
+      client,
+      (frame) => frame.dshSessionId === dshSessionId,
+      45000,
+    );
+    const delegation = await sendDelegation(client, {
+      workdir: harness.workspace,
+      dshSessionId,
+      content: `REAL_STOP_ACTIVE_${randomUUID()}`,
+    });
+    await waitFor(
+      () =>
+        harness.service.repository.getIntervalByThread(delegation.threadId)?.state === "running"
+          ? true
+          : undefined,
+      15000,
+      "real PI interval running",
+    );
+    const operator = await connectCli(harness);
+    const busy = await operator.request({ type: "hub.stop", requestId: randomUUID() }, 10000);
+    expect(busy).toMatchObject({ type: "hub.stop.result", ok: false, code: "HUB_BUSY" });
+    const pty = harness.ptys[0];
+    if (!pty) throw new Error("missing real worker PTY");
+    expect(pty.hasExited).toBe(false);
+    expect(fs.existsSync(harness.service.paths.runtimeFile)).toBe(true);
+
+    const delivery = await reportPromise;
+    expect(delivery).toMatchObject({
+      type: "report.deliver",
+      threadId: delegation.threadId,
+      status: "completed",
+      text: slowReply,
+    });
+    acknowledgeReport(client, delivery);
+    await waitFor(
+      () => {
+        const report = harness.service.repository.getReport(delivery.reportId);
+        return report && report.delivered_at !== null ? report : undefined;
+      },
+      10000,
+      "real worker report acknowledged",
+    );
+    expect(harness.service.repository.listPendingReports()).toHaveLength(0);
+    expect(harness.ptys).toHaveLength(1);
+    expect(pty.hasExited).toBe(false);
+
+    const stopped = await operator.request({ type: "hub.stop", requestId: randomUUID() }, 10000);
+    expect(stopped).toMatchObject({ type: "hub.stop.result", ok: true });
+    await harness.service.stopped;
+    await waitFor(() => (pty.hasExited ? true : undefined), 10000, "real worker PTY exit");
+    expect(fs.existsSync(harness.service.paths.runtimeFile)).toBe(false);
+    const providerRequests = fs
+      .readFileSync(harness.providerLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { request: number });
+    expect(providerRequests).toHaveLength(1);
+    expect(fs.readFileSync(harness.loggerFile, "utf8")).not.toContain(slowReply);
+    client.close();
+  }, 70000);
+
+  it("[stop-real] closes a real attach Controller and reaps the idle real PI worker on explicit stop", async () => {
+    const harness = await createE2EHarness({
+      includeBridge: true,
+      persistSessions: true,
+      withLogger: true,
+    });
+    const client = await connectDsh(harness);
+    const dshSessionId = `dsh-session-${randomUUID()}`;
+    await announceSession(client, dshSessionId);
+    const reportPromise = nextReportDelivery(
+      client,
+      (frame) => frame.dshSessionId === dshSessionId,
+    );
+    const delegation = await sendDelegation(client, {
+      workdir: harness.workspace,
+      dshSessionId,
+      content: `REAL_STOP_IDLE_${randomUUID()}`,
+    });
+    const delivery = await reportPromise;
+    expect(delivery.status).toBe("completed");
+    acknowledgeReport(client, delivery);
+    await waitFor(
+      () => {
+        const report = harness.service.repository.getReport(delivery.reportId);
+        return report && report.delivered_at !== null ? report : undefined;
+      },
+      10000,
+      "idle worker report acknowledged",
+    );
+    const pty = harness.ptys[0];
+    if (!pty) throw new Error("missing idle real worker PTY");
+    const controller = spawnRealAttach(harness, delegation.threadId);
+    await controller.waitForOutput("E2E_PI_WORKER_REPLY", 15000);
+    expect(controller.host.hasExited).toBe(false);
+    expect(pty.hasExited).toBe(false);
+    expect(harness.service.repository.listActiveIntervals()).toHaveLength(0);
+    const reportsBefore = harness.service.repository.listPendingReports().length;
+    expect(reportsBefore).toBe(0);
+
+    const operator = await connectCli(harness);
+    const stopped = await operator.request({ type: "hub.stop", requestId: randomUUID() }, 10000);
+    expect(stopped).toMatchObject({ type: "hub.stop.result", ok: true });
+    await harness.service.stopped;
+    await waitFor(() => (pty.hasExited ? true : undefined), 10000, "idle worker PTY exit");
+    await waitFor(
+      () => (controller.host.hasExited ? true : undefined),
+      10000,
+      "attach closed by stop",
+    );
+    expect(fs.existsSync(harness.service.paths.runtimeFile)).toBe(false);
+    expect(fs.readFileSync(harness.loggerFile, "utf8")).not.toContain("E2E_PI_WORKER_REPLY");
+    client.close();
+  }, 60000);
+
+  it("[stop-real] stops a real Controller executing only a pure-human PI turn without a report or hub log leak", async () => {
+    const humanMarker = `HUMAN_ONLY_INPUT_${randomUUID()}`;
+    const humanReply = `HUMAN_ONLY_REPLY_${randomUUID()}_${"h".repeat(220)}`;
+    const harness = await createE2EHarness({
+      includeBridge: true,
+      persistSessions: true,
+      withLogger: true,
+      reply: humanReply,
+      tokensPerSecond: 10,
+    });
+    const client = await connectDsh(harness);
+    const dshSessionId = `dsh-session-${randomUUID()}`;
+    await announceSession(client, dshSessionId);
+    const reportPromise = nextReportDelivery(
+      client,
+      (frame) => frame.dshSessionId === dshSessionId,
+      45000,
+    );
+    const delegation = await sendDelegation(client, {
+      workdir: harness.workspace,
+      dshSessionId,
+      content: `REAL_STOP_HUMAN_BASE_${randomUUID()}`,
+    });
+    const delivery = await reportPromise;
+    expect(delivery).toMatchObject({ status: "completed", text: humanReply });
+    acknowledgeReport(client, delivery);
+    await waitFor(
+      () => {
+        const report = harness.service.repository.getReport(delivery.reportId);
+        return report && report.delivered_at !== null ? report : undefined;
+      },
+      10000,
+      "baseline report acknowledged before human turn",
+    );
+    const pty = harness.ptys[0];
+    if (!pty) throw new Error("missing real worker PTY for human turn");
+    const controller = spawnRealAttach(harness, delegation.threadId);
+    await controller.waitForOutput("HUMAN_ONLY_REPLY_", 15000);
+    controller.write(humanMarker + "\r");
+    await waitFor(
+      () => {
+        if (!fs.existsSync(harness.providerLog)) return undefined;
+        const entries = fs
+          .readFileSync(harness.providerLog, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as { request: number; userText: string });
+        return entries.length >= 2 && entries[1]?.userText.includes(humanMarker) ? true : undefined;
+      },
+      15000,
+      "pure-human prompt reaches real PI provider",
+    );
+    expect(harness.service.repository.listActiveIntervals()).toHaveLength(0);
+    expect(harness.service.repository.listPendingReports()).toHaveLength(0);
+    const operator = await connectCli(harness);
+    const stopped = await operator.request({ type: "hub.stop", requestId: randomUUID() }, 10000);
+    expect(stopped).toMatchObject({ type: "hub.stop.result", ok: true });
+    await harness.service.stopped;
+    await waitFor(() => (pty.hasExited ? true : undefined), 10000, "human-turn worker PTY exit");
+    await waitFor(
+      () => (controller.host.hasExited ? true : undefined),
+      10000,
+      "human attach closed",
+    );
+    expect(fs.existsSync(harness.service.paths.runtimeFile)).toBe(false);
+    expect(findLocalFileContaining(harness.agentDir, ".jsonl", humanMarker)).toBeDefined();
+    for (const file of collectFiles(harness.logsRoot, ".jsonl")) {
+      const text = fs.readFileSync(file, "utf8");
+      expect(text).not.toContain(humanMarker);
+      expect(text).not.toContain(humanReply);
+    }
+    for (const file of collectFiles(harness.home, ".sqlite3")) {
+      expect(fs.readFileSync(file).includes(Buffer.from(humanMarker, "utf8"))).toBe(false);
+    }
+    client.close();
+  }, 90000);
+
+  it("[attach-real] built attach CLI drives a real hub PTY worker through Controller/Observer, resize, takeover, detach, and reconnect", async () => {
+    const harness = await createE2EHarness({
+      includeBridge: true,
+      persistSessions: true,
+      withLogger: true,
+    });
+    const client = await connectDsh(harness);
+    const dshSessionId = `dsh-session-${randomUUID()}`;
+    await announceSession(client, dshSessionId);
+    const reportPromise = nextReportDelivery(
+      client,
+      (frame) => frame.dshSessionId === dshSessionId,
+    );
+    const delegation = await sendDelegation(client, {
+      workdir: harness.workspace,
+      dshSessionId,
+      content: `REAL_ATTACH_TASK_${randomUUID()}`,
+    });
+    const delivery = await reportPromise;
+    expect(delivery).toMatchObject({ status: "completed", text: "E2E_PI_WORKER_REPLY" });
+    acknowledgeReport(client, delivery);
+    await waitFor(
+      () => {
+        const report = harness.service.repository.getReport(delivery.reportId);
+        return report && report.delivered_at !== null ? report : undefined;
+      },
+      10000,
+      "initial real report acknowledged",
+    );
+    const pty = harness.ptys[0];
+    if (!pty) throw new Error("missing real hub PTY worker");
+    const controller = spawnRealAttach(harness, delegation.threadId, 100, 32);
+    await controller.waitForOutput("E2E_PI_WORKER_REPLY", 20000);
+    await waitFor(
+      () => (pty.cols === 100 && pty.rows === 32 ? true : undefined),
+      10000,
+      "real worker accepts Controller geometry",
+    );
+    const observer = spawnRealAttach(harness, delegation.threadId, 80, 24);
+    await observer.waitForOutput("E2E_PI_WORKER_REPLY", 20000);
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    expect(pty.cols).toBe(100);
+    expect(pty.rows).toBe(32);
+    const observerForbidden = `OBSERVER_FORBIDDEN_${randomUUID()}`;
+    observer.write(`${observerForbidden}\r`);
+    await new Promise<void>((resolve) => setTimeout(resolve, 250));
+    expect(readProviderEntries(harness.providerLog)).toHaveLength(1);
+    expect(readProviderEntries(harness.providerLog)[0]?.userText).not.toContain(observerForbidden);
+    controller.host.resize(120, 34);
+    await waitFor(
+      () => (pty.cols === 120 && pty.rows === 34 ? true : undefined),
+      10000,
+      "real worker PTY resized by Controller",
+    );
+    await controller.waitForOutput("\u001b[8;34;120t", 10000);
+    await observer.waitForOutput("\u001b[8;34;120t", 10000);
+    const takeover = spawnRealAttach(harness, delegation.threadId, 90, 28, ["--takeover"]);
+    await takeover.waitForOutput("E2E_PI_WORKER_REPLY", 20000);
+    await waitFor(
+      () => (pty.cols === 90 && pty.rows === 28 ? true : undefined),
+      10000,
+      "real worker PTY resized by takeover Controller",
+    );
+    expect(controller.host.hasExited).toBe(false);
+    expect(observer.host.hasExited).toBe(false);
+    const takeoverPrompt = `REAL_TAKEOVER_HUMAN_${randomUUID()}`;
+    const demoted = `DEMOTED_MUST_NOT_REACH_${randomUUID()}`;
+    controller.write(`${demoted}\r`);
+    observer.write(`${observerForbidden}_AFTER\r`);
+    takeover.write(`${takeoverPrompt}\r`);
+    await waitFor(
+      () => (readProviderEntries(harness.providerLog).length >= 2 ? true : undefined),
+      15000,
+      "takeover Controller input reaches real PI",
+    );
+    const providerEntries = readProviderEntries(harness.providerLog);
+    expect(providerEntries).toHaveLength(2);
+    expect(providerEntries[1]?.userText).toContain(takeoverPrompt);
+    expect(providerEntries.map((entry) => entry.userText).join("\n")).not.toContain(demoted);
+    expect(providerEntries.map((entry) => entry.userText).join("\n")).not.toContain(
+      observerForbidden,
+    );
+    await waitFor(
+      () =>
+        fs.readFileSync(harness.loggerFile, "utf8").includes("worker.idle") ? true : undefined,
+      15000,
+      "real PI pure-human turn settles",
+    );
+    expect(controller.host.hasExited).toBe(false);
+    expect(observer.host.hasExited).toBe(false);
+    expect(takeover.host.hasExited).toBe(false);
+    expect(pty.hasExited).toBe(false);
+    expect(harness.service.repository.listActiveIntervals()).toHaveLength(0);
+    expect(harness.service.repository.listPendingReports()).toHaveLength(0);
+    controller.host.write(Buffer.from([0x1d]));
+    observer.host.write(Buffer.from([0x1d]));
+    takeover.host.write(Buffer.from([0x1d]));
+    await waitFor(
+      () =>
+        controller.host.hasExited && observer.host.hasExited && takeover.host.hasExited
+          ? true
+          : undefined,
+      10000,
+      "all real attach clients detach",
+    );
+    expect(pty.hasExited).toBe(false);
+    for (const realAttach of [controller, observer, takeover])
+      expect(realAttach.output()).not.toContain('"level":"');
+    const reconnect = spawnRealAttach(harness, delegation.threadId, 82, 26);
+    await reconnect.waitForOutput("E2E_PI_WORKER_REPLY", 20000);
+    await waitFor(
+      () => (pty.cols === 82 && pty.rows === 26 ? true : undefined),
+      10000,
+      "reconnected real attach becomes Controller and resizes worker",
+    );
+    expect(pty.hasExited).toBe(false);
+    expect(reconnect.output()).not.toContain(observerForbidden);
+    const logText = collectFiles(harness.logsRoot, ".jsonl")
+      .map((file) => fs.readFileSync(file, "utf8"))
+      .join("\n");
+    expect(logText).not.toContain(takeoverPrompt);
+    expect(logText).not.toContain(observerForbidden);
+    expect(logText).not.toContain(demoted);
+    expect(logText).not.toContain("E2E_PI_WORKER_REPLY");
+    client.close();
+  }, 120000);
 });

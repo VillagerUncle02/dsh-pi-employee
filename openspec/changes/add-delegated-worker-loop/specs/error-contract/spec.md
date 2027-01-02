@@ -22,18 +22,22 @@ DSH 工具回执、DSH↔hub IPC、hub↔bridge 消息以及 attach 的控制请
 
 #### Scenario: Unresolved trust is distinguishable from malformed input
 - **WHEN** 输入格式合法但目标 cwd 的 project trust 尚未解决
-- **THEN** 失败结果使用 `HUMAN_ATTENTION_REQUIRED` 与对应结构，而不是把它归为 `INVALID_INPUT` 或仅靠一段中文说明区分的错误
+- **THEN** 失败结果使用 `HUMAN_ATTENTION_REQUIRED` 与 `conflict` 类别及对应结构，而不是把它归为 `INVALID_INPUT`、`PERMISSION_DENIED` 或仅靠一段中文说明区分的错误
 
 #### Scenario: Task failure is not confused with request failure
 - **WHEN** `pi_delegate` 已成功接受并回执任务，PI 随后在运行中失败
 - **THEN** 接受回执仍保持 `accepted`，随后的报告终态是 `failed`；它不会被追写成派工调用失败或 `completed`
 
+#### Scenario: Reusing an idempotency key with different payload is a conflict
+- **WHEN** 调用方用已接受的同一 `messageId` 重新发送 `delegate.request`，但 `dshSessionId`、`workdir` 或 `content` 与原请求不同
+- **THEN** hub 返回 `DELEGATION_CONFLICT`，类别为 `conflict`、`retryable=false`，原 thread、message、interval 与任务状态保持不变，不创建第二任务或 worker
+
 ### Requirement: Retry advice is conservative and side-effecting work is never retried automatically
-失败结果的 `retryable` MUST 默认是 `false`，只有错误确属瞬时连接或资源问题且同一请求可安全重复时才可为 `true`。Hub、DSH 插件与 bridge MUST NOT 自动重试新的派工或有副作用的 PI 执行；请求可能已被对方接受的“结果未知”MUST 不得仅凭超时或断链判定为可盲目重试。
+失败结果的 `retryable` MUST 默认是 `false`，只有错误确属瞬时连接或资源问题且同一请求可安全重复时才可为 `true`。Hub、DSH 插件与 bridge MUST NOT 自动重试新的派工或有副作用的 PI 执行；请求可能已被对方接受的“结果未知”MUST 不得仅凭超时或断链判定为可盲目重试。唯一例外是 hub 的持久报告 outbox：`report.deliver` 可按 delegation 的 Preserve pending reports 规则在默认 10s ack 超时后以 250ms 起指数退避至 30s 重投，因为它始终复用同一 `reportId`／`deliveryMessageId`、每次只是新 `attemptId`，且 DSH 插件对 raw log 判重并只补 ack，不重复插入消息或再次执行 PI。
 
 #### Scenario: Timeout after dispatch is not automatically retried
-- **WHEN** 已接受的任务或报告请求在等待响应时超时，且对端可能已经收到它
-- **THEN** 该次失败不得自动再次执行派工或产生第二次任务；调用方看到保守的不可盲目重试语义和稳定失败结果
+- **WHEN** DSH 插件发送的 `delegate.request` 在等待接受回执时超时或断链，且 hub 可能已经持久接受它
+- **THEN** 那次工具调用返回保守失败且 `retryable=false`，插件不得自动再次发送派工、执行 PI 或产生第二个 thread／task；对同一 `messageId` 的显式幂等重送是独立调用方行为，由 hub 去重
 
 #### Scenario: Idempotent repeated message is deduplicated rather than re-executed
 - **WHEN** 外部调用方使用同一个消息 id 重试一个可去重请求

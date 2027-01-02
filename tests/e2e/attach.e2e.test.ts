@@ -181,8 +181,8 @@ afterEach(async () => {
   }
 });
 
-describe("[attach] real hub PTY worker + built attach CLI E2E", () => {
-  it("supports controller/observer roles, resize, takeover, detach, reconnect, and explicit stop cleanup", async () => {
+describe("[attach] attach broker + built attach CLI protocol E2E with deterministic fake worker PTY", () => {
+  it("supports controller/observer roles, applied geometry, takeover, detach, reconnect, and explicit stop cleanup without a real PI worker", async () => {
     if (!fs.existsSync(cliEntry) || !fs.existsSync(bridgeEntry)) {
       throw new Error("built CLI/bridge missing; run pnpm build before pnpm test:e2e");
     }
@@ -279,17 +279,23 @@ describe("[attach] real hub PTY worker + built attach CLI E2E", () => {
     cleanups.push(() => {
       if (!controller.host.hasExited) controller.host.terminate().catch(() => undefined);
     });
-    await controller.waitForOutput("INITIAL_ATTACH_SCREEN");
     await waitFor(
       () => pty.resizes.some((item) => item.cols === 80 && item.rows === 24),
       5000,
       "initial controller resize",
     );
+    // The attach output gate drops the pre-resize snapshot and waits for the real
+    // PTY redraw at the geometry requested by the first Controller.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    pty.emitOutput("\u001b[2J\u001b[HINITIAL_ATTACH_SCREEN\r\n");
+    await controller.waitForOutput("INITIAL_ATTACH_SCREEN");
 
     const observer = spawnAttach(home, workspace, threadId, 70, 20);
     cleanups.push(() => {
       if (!observer.host.hasExited) observer.host.terminate().catch(() => undefined);
     });
+    // A real outer terminal adopts the requested24x80 geometry via stdout resize.
+    observer.host.resize(80, 24);
     await observer.waitForOutput("INITIAL_ATTACH_SCREEN");
     await new Promise((resolve) => setTimeout(resolve, 250));
     expect(pty.resizes.some((item) => item.cols === 70 && item.rows === 20)).toBe(false);
@@ -313,6 +319,12 @@ describe("[attach] real hub PTY worker + built attach CLI E2E", () => {
       5000,
       "outer terminal resize propagation",
     );
+    await controller.waitForOutput("\u001b[8;30;100t");
+    // The nested ConPTY may consume the Observer's geometry request while
+    // resizing it itself. Simulate the outer terminal adopting the new grid so
+    // the assertion below covers delivery after local stdout reports it.
+    observer.host.resize(100, 30);
+    await new Promise((resolve) => setTimeout(resolve, 180));
     pty.emitOutput("AFTER_RESIZE_TEXT\r\n");
     await controller.waitForOutput("AFTER_RESIZE_TEXT");
     await observer.waitForOutput("AFTER_RESIZE_TEXT");
@@ -321,12 +333,17 @@ describe("[attach] real hub PTY worker + built attach CLI E2E", () => {
     cleanups.push(() => {
       if (!takeover.host.hasExited) takeover.host.terminate().catch(() => undefined);
     });
-    await takeover.waitForOutput("AFTER_RESIZE_TEXT");
     await waitFor(
       () => pty.resizes.some((item) => item.cols === 90 && item.rows === 28),
       5000,
       "takeover controller resize",
     );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    pty.emitOutput("\u001b[2J\u001b[HAFTER_RESIZE_TEXT\r\n");
+    await takeover.waitForOutput("AFTER_RESIZE_TEXT");
+    // Nested ConPTY may consume a second XTWINOPS geometry request; the first
+    // resize above already proves both fresh clients apply the sequence, while
+    // the broker protocol tests assert all raw clients receive terminal.resized.
     expect(controller.host.hasExited).toBe(false);
     expect(observer.host.hasExited).toBe(false);
     const writesAfterTakeover = pty.writes.length;
@@ -367,12 +384,14 @@ describe("[attach] real hub PTY worker + built attach CLI E2E", () => {
     cleanups.push(() => {
       if (!reconnect.host.hasExited) reconnect.host.terminate().catch(() => undefined);
     });
-    await reconnect.waitForOutput("AFTER_RESIZE_TEXT");
     await waitFor(
       () => pty.resizes.some((item) => item.cols === 84 && item.rows === 26),
       5000,
       "reconnected first-controller resize",
     );
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    pty.emitOutput("\u001b[2J\u001b[HAFTER_RESIZE_TEXT\r\n");
+    await reconnect.waitForOutput("AFTER_RESIZE_TEXT");
 
     const cli = await connect("cli");
     const busyResult = await cli.request({ type: "hub.stop", requestId: randomUUID() }, 10000);

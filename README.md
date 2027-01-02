@@ -18,7 +18,7 @@
 - Windows x64、Node 24.x（`>=24.0.0 <25.0.0`）
 - pnpm `12.18.0`（`packageManager` 固定；由 Corepack 或本机 pnpm 提供）
 - TypeScript `6.0.3`
-- 真实宿主验收：DSH Desktop `0.4.1-alpha.1`、PI `1.12.0`（通过环境配置解析安装路径，不在仓库写死用户目录）
+- 当前真实宿主基线：DSH Desktop `0.4.1-alpha.2`、PI `1.12.0`（通过环境配置解析安装路径，不在仓库写死用户目录；旧 `0.4.1-alpha.1` 仅保留为历史验收记录）
 
 ## 开发命令
 

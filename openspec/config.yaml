@@ -1,32 +1,32 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  Division of responsibility: OpenSpec is the project's document skeleton for change intent, behavior specs, design, tasks, progress, and archive state. Matt Pocock skills supply reusable engineering discipline for producing that work. OpenSpec owns artifact structure and workflow state; each referenced skill owns its method.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
+  Skills use the portable Agent Skills layout `<name>/SKILL.md`. The installed Matt skills normally live under the user's home directory at `~/.agents/skills/<name>/SKILL.md`, or in another configured skill directory. Resolve skills by name through the current agent's native skill mechanism; if that is unavailable or a skill is not advertised, read its file directly with the available file-reading capability. Use path syntax appropriate to the host.
 
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+  Read only the SKILL.md and linked references needed for the current stage, before acting. If a skill cannot be found, say so and fall back to repository docs and ADRs.
+
+  The active OpenSpec change is the originating spec for Matt workflows. When a skill expects its own spec, tickets, issue tracker, or progress tracker, map that step to the OpenSpec artifacts and tasks instead. Follow explicit user instructions over these defaults. Never assume an agent runtime, tool name, or subagent API; adapt to the capabilities available.
+
+rules:
+  proposal:
+    - "Read `to-spec` before drafting. Apply its discipline for the problem, scope, and behavior to this proposal."
+  specs:
+    - "Read `to-spec` before writing specs. Apply its behavior and verification discipline to OpenSpec requirements and scenarios."
+  design:
+    - "Read `to-spec` for testing and design decisions, and `codebase-design` for module boundaries and seams. Read `domain-modeling` only when terminology or durable architecture decisions are involved."
+    - "For a design question that needs primary-source investigation or a throwaway experiment, read `research` or `prototype` respectively. Do not invoke them for routine decisions."
+  tasks:
+    - "Read `to-tickets` before writing tasks. Apply its slicing and dependency discipline to OpenSpec tasks.md."
+
+operations:
+  apply:
+    guidance:
+      - "Read `implement` before applying. Follow `tdd` at the agreed public seams while writing production code."
+      - "Read `implement-spec` only when independent ready tasks benefit from parallel orchestration and the environment supports isolated workers or worktrees. Adapt its task-graph and integration discipline to the OpenSpec tasks and repository workflow; without those capabilities, follow its dependency ordering and integration discipline sequentially. Open a PR only when requested."
+      - "Run the repository typecheck, tests, and build checks as work progresses. If an unexpected failure requires real diagnosis rather than an expected TDD red, read `diagnosing-bugs`."
+      - "Before completing the change, read `code-review`. Use the active OpenSpec change as the Spec source and keep Standards and Spec as separate axes: run them in parallel when isolated subagents are available, otherwise as two sequential passes. Ask the user for the fixed point if unclear. Fix valid findings and rerun affected checks."
+  archive:
+    guidance:
+      - "Archive only when tasks and required verification are complete, `code-review` findings are resolved or explicitly recorded, and any OpenSpec verify step passes. Preserve unresolved risks and manual-only checks."

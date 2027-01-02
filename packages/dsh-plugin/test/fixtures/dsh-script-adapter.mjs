@@ -184,13 +184,17 @@ export function apply(ctx) {
       description: "Test-only tool that waits for a signal file or a bounded timeout.",
       parameters: {
         ms: { type: "integer", required: true, description: "Maximum wait in milliseconds." },
+        signalFile: {
+          type: "string",
+          description: "Optional test-only release file overriding DSH_PI_SIGNAL_FILE.",
+        },
       },
       output: {
         schema: { type: "boolean" },
         render: (_args, value) => [{ type: "text", text: String(value) }],
       },
       async execute(args, exec) {
-        const signalFile = process.env.DSH_PI_SIGNAL_FILE;
+        const signalFile = args.signalFile ?? process.env.DSH_PI_SIGNAL_FILE;
         const deadline = Date.now() + Number(args.ms ?? 0);
         log("probe_wait_enter", {
           agentId: exec?.agent?.id,
