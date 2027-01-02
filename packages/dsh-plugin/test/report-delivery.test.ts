@@ -51,6 +51,8 @@ interface FakeState {
   sent: DshReportOutboundFrame[];
   diagnostics: Array<{ event: string; fields: SafeLogFields }>;
   readSessionCalls: string[];
+  listedAgents?: DshReportAgent[];
+  inboxReads: string[];
 }
 
 function makeHarness(initial: Partial<FakeState> = {}): {
@@ -71,6 +73,7 @@ function makeHarness(initial: Partial<FakeState> = {}): {
     sent: [],
     diagnostics: [],
     readSessionCalls: [],
+    inboxReads: [],
     ...initial,
   };
   const addAgent = (id: string): DshReportAgent => {
@@ -92,11 +95,14 @@ function makeHarness(initial: Partial<FakeState> = {}): {
         : state.flushResult;
     },
     agents: {
-      list: () => [...state.agents.values()],
+      list: () => state.listedAgents ?? [...state.agents.values()],
       get: (id) => state.agents.get(id),
     },
     isAgentIdle: (agent) => state.idle[agent.id] ?? false,
-    readInbox: (agent) => state.inbox[agent.id] ?? { nextTurn: [], nextStep: [] },
+    readInbox: (agent) => {
+      state.inboxReads.push(agent.id);
+      return state.inbox[agent.id] ?? { nextTurn: [], nextStep: [] };
+    },
     followup: (agent, message) => {
       state.followups.push({ agent, message });
     },
@@ -436,5 +442,116 @@ describe("DSH report delivery adapter factory", () => {
     await delivery.deliver(frame());
     expect(state.followups.length).toBe(1);
     expect(state.sent[0]?.type).toBe("report.ack");
+  });
+
+  it("consumed evidence survives compaction: ack-only without followup or wake, live and cold", async () => {
+    // 6.4(a) attempt matrix: consumed+compacted. The append-only raw log keeps the
+    // consumed plugin user/message across compaction; compaction summary/checkpoint
+    // events must not be mistaken for consumed or inserted evidence.
+    const compactedRawLog = {
+      events: [
+        { type: "user/message", data: pluginMessage(MESSAGE_ID) },
+        {
+          type: "session/compacted",
+          data: { compactionId: "compact-1", shadowedSeqs: [1, 2, 3], tokenEstimate: 4096 },
+        },
+        {
+          type: "user/message",
+          data: {
+            id: "summary-1",
+            role: "user",
+            source: { kind: "compaction" },
+            content: [{ type: "text", text: "COMPACT_SUMMARY_BODY" }],
+          },
+        },
+        {
+          type: "agent/inbox/spliced",
+          data: { target: "next-turn", start: 0, inserted: [pluginMessage("unrelated")] },
+        },
+      ],
+    };
+    // Cold (no live agent): direct ack, no flush/wake/followup.
+    const cold = makeHarness({ rawLog: compactedRawLog });
+    await cold.delivery.deliver(frame());
+    expect(cold.state.sent).toEqual([
+      {
+        type: "report.ack",
+        attemptId: "attempt-1",
+        reportId: "report-1",
+        deliveryMessageId: MESSAGE_ID,
+      },
+    ]);
+    expect(cold.state.flushCalls).toEqual([]);
+    expect(cold.state.wakes).toEqual([]);
+    expect(cold.state.followups).toEqual([]);
+    // Live: flush true then ack-only; a second attempt only re-acks.
+    const live = makeHarness({ rawLog: compactedRawLog });
+    live.addAgent(AGENT_ID);
+    await live.delivery.deliver(frame());
+    await live.delivery.deliver(frame({ attemptId: "attempt-2" }));
+    expect(live.state.sent.map((item) => item.type)).toEqual(["report.ack", "report.ack"]);
+    expect(live.state.sent[1]).toMatchObject({ attemptId: "attempt-2" });
+    expect(live.state.followups).toEqual([]);
+    expect(live.state.wakes).toEqual([]);
+    expect(live.state.flushCalls.length).toBe(2);
+  });
+
+  it("empty agent list sends an empty snapshot and duplicate listed ids are deduplicated", async () => {
+    const { state, delivery } = makeHarness({ rawLog: { events: [] } });
+    await delivery.syncLiveAgents();
+    expect(state.sent).toEqual([{ type: "session.available", dshSessionIds: [] }]);
+    const agentA: DshReportAgent = { id: "A", session: { id: "A" } };
+    const agentB: DshReportAgent = { id: "B", session: { id: "B" } };
+    state.listedAgents = [agentA, agentA, agentB, agentA];
+    await delivery.syncLiveAgents();
+    expect(state.sent.at(-1)).toEqual({
+      type: "session.available",
+      dshSessionIds: ["A", "B"],
+    });
+  });
+
+  it("a delivery for one session performs no followup, flush, wake, or inbox read on another", async () => {
+    const { state, delivery, addAgent } = makeHarness({ rawLog: { events: [] } });
+    addAgent("A");
+    addAgent("B");
+    state.inbox.B = { nextTurn: [pluginMessage("p-b")], nextStep: [] };
+    await delivery.deliver(frame({ dshSessionId: "A" }));
+    expect(state.followups).toHaveLength(1);
+    expect(state.followups[0]?.agent.id).toBe("A");
+    expect(state.flushCalls).toEqual([state.agents.get("A")?.session]);
+    expect(state.wakes).toEqual([]);
+    expect(state.inboxReads).toEqual([]);
+    expect(state.inbox.B).toEqual({ nextTurn: [pluginMessage("p-b")], nextStep: [] });
+    expect(state.sent.map((item) => item.type)).toEqual(["report.ack"]);
+  });
+
+  it("repeat inserted attempts wake exactly once and ack each attempt without followup", async () => {
+    const { state, delivery, addAgent } = makeHarness({
+      rawLog: {
+        events: [
+          {
+            type: "agent/inbox/spliced",
+            data: { target: "next-turn", start: 0, inserted: [pluginMessage(MESSAGE_ID)] },
+          },
+        ],
+      },
+    });
+    addAgent(AGENT_ID);
+    state.inbox[AGENT_ID] = { nextTurn: [pluginMessage(MESSAGE_ID)], nextStep: [] };
+    await delivery.deliver(frame({ attemptId: "attempt-1" }));
+    await delivery.deliver(frame({ attemptId: "attempt-2" }));
+    await delivery.deliver(frame({ attemptId: "attempt-3" }));
+    expect(state.wakes).toEqual([AGENT_ID]);
+    expect(state.followups).toEqual([]);
+    expect(state.sent.map((item) => item.type)).toEqual([
+      "report.ack",
+      "report.ack",
+      "report.ack",
+    ]);
+    expect(state.sent.map((item) => (item as { attemptId: string }).attemptId)).toEqual([
+      "attempt-1",
+      "attempt-2",
+      "attempt-3",
+    ]);
   });
 });

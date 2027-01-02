@@ -77,8 +77,26 @@ class ScriptedAdapter extends LlmAdapter {
   pending(model) {
     return (this.queues.get(model) ?? []).length;
   }
+  // Advertise adapter-owned capacity so dsh-compaction-basic can resolve a
+  // pressure spec (resolveCompactSpec throws TargetPressureConfigError and
+  // automatic compaction is skipped when contextWindow is absent). Small
+  // scripts never reach the default 0.9-ratio threshold (~167k tokens), so
+  // this does not change other tests' behavior; W4 lowers thresholdRatio via
+  // its overlay to exercise real pressure compaction.
+  async resolveModel(provider, model) {
+    return { provider, id: model, name: model, context: { contextWindow: 200000 } };
+  }
   async *stream(options) {
     if (options.purpose) {
+      // Purpose-routed calls (e.g. compaction summarization, purpose:'compaction'
+      // in dsh-compaction-basic/src/summarizer.ts) get a fixed answer without
+      // popping the script queue; log them as compaction evidence.
+      log("llm_purpose_request", {
+        purpose: options.purpose,
+        provider: options.provider,
+        model: options.model,
+        sessionId: options.sessionId,
+      });
       yield* this.textBlocks("Title");
       return;
     }
